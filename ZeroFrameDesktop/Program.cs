@@ -619,6 +619,24 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
 
     private static Icon CreateZeroFrameIcon()
     {
+        try
+        {
+            string icoPath = Path.Combine(AppContext.BaseDirectory, "ZeroFrame.ico");
+            if (File.Exists(icoPath))
+            {
+                return new Icon(icoPath);
+            }
+            if (!string.IsNullOrEmpty(Environment.ProcessPath) && File.Exists(Environment.ProcessPath))
+            {
+                var assoc = Icon.ExtractAssociatedIcon(Environment.ProcessPath);
+                if (assoc != null) return assoc;
+            }
+        }
+        catch
+        {
+            // Fall through to procedural fallback
+        }
+
         using var bmp = new Bitmap(64, 64);
         using (var g = Graphics.FromImage(bmp))
         {

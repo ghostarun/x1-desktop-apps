@@ -12,6 +12,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.5.4] — 2026-12-14
+
+**Git tag:** `zeroframe-v6.5.4` · **Matching controller/studio release:** `zeroframe` `v6.5.4`
+
+### Changed
+- **Crimson Aperture Native App Icon (`ZeroFrameDesktop/ZeroFrame.ico`, `ZeroFrame.csproj`, `Program.cs`):** Embedded multi-resolution (`16/32/48/256px`) Logo 2 `.ico` via `<ApplicationIcon>` and updated `CreateZeroFrameIcon()` to load `ZeroFrame.ico` (with `ExtractAssociatedIcon` and procedural fallbacks) for the Windows `.exe`, taskbar, tray icon, and Studio window titlebar.
+
+---
+
 ## [ZeroFrameDesktop 6.5.3] — 2026-12-14
 
 **Git tag:** `zeroframe-v6.5.3` · **Matching controller/studio release:** `zeroframe` `v6.5.3`
