@@ -96,6 +96,11 @@ internal sealed class WidgetTelemetrySnapshot
     public string? LastVocalLabel { get; set; }
     public DateTime? LastVocalAtUtc { get; set; }
     public long? InactivityKickEpoch { get; set; }
+    public bool AlertMasterEnabled { get; set; }
+    public bool NtfyEnabled { get; set; } = true;
+    public bool NtfyConfigured { get; set; }
+    public bool DiscordEnabled { get; set; } = true;
+    public bool DiscordConfigured { get; set; }
     public List<AudioTrackLevel> AudioTracks { get; set; } = new();
     public RtssReading? Rtss { get; set; }
 }
@@ -154,6 +159,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
     private string? _hoveredAction;
     private readonly bool _rtssInstalled = File.Exists(RtssExePath);
     private bool _rtssRunning;
+    private static readonly HttpClient WidgetHttp = new() { Timeout = TimeSpan.FromSeconds(3) };
 
     // Reusable GDI fonts (disposed cleanly on FormClosed)
     private readonly Font _fBold = new("Segoe UI Semibold", 8.5f);
@@ -396,7 +402,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
         if (_prefs.ShowAudioMeters) h += 64;
         if (_prefs.ShowSessionStrip) h += 52;
         else h += 38; // Always keep lightweight clips-count strip visible during game
-        if (_prefs.ShowQuickActions) h += 42;
+        if (_prefs.ShowQuickActions) h += 68;
         return Math.Max(90, h + 10);
     }
 
@@ -508,6 +514,23 @@ internal sealed class ZeroFrameMonitorWidget : Form
             }
             catch { }
         });
+        menu.Items.Add(new ToolStripSeparator());
+        var ntfyMenuItem = new ToolStripMenuItem("Phone Push Alerts (ntfy)")
+        {
+            Checked = _snap.AlertMasterEnabled && _snap.NtfyEnabled,
+            CheckOnClick = false
+        };
+        ntfyMenuItem.Click += (_, _) => _ = ToggleAlertChannelAsync("ntfy");
+        menu.Items.Add(ntfyMenuItem);
+
+        var discordMenuItem = new ToolStripMenuItem("Discord Channel Alerts")
+        {
+            Checked = _snap.AlertMasterEnabled && _snap.DiscordEnabled,
+            CheckOnClick = false
+        };
+        discordMenuItem.Click += (_, _) => _ = ToggleAlertChannelAsync("discord");
+        menu.Items.Add(discordMenuItem);
+
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Hide Widget", null, (_, _) => HideWidget());
         return menu;
@@ -713,6 +736,12 @@ internal sealed class ZeroFrameMonitorWidget : Form
                 break;
             case "bookmark":
                 _onDropBookmark();
+                break;
+            case "toggle_ntfy":
+                _ = ToggleAlertChannelAsync("ntfy");
+                break;
+            case "toggle_discord":
+                _ = ToggleAlertChannelAsync("discord");
                 break;
             case "next_monitor":
                 MoveToNextMonitor();
@@ -1257,6 +1286,33 @@ internal sealed class ZeroFrameMonitorWidget : Form
         return y + h;
     }
 
+    private async Task ToggleAlertChannelAsync(string channel)
+    {
+        bool nextNtfy = _snap.AlertMasterEnabled && _snap.NtfyEnabled;
+        bool nextDiscord = _snap.AlertMasterEnabled && _snap.DiscordEnabled;
+        if (channel == "ntfy") nextNtfy = !nextNtfy;
+        else if (channel == "discord") nextDiscord = !nextDiscord;
+
+        // Optimistic immediate repaint on UI thread
+        _snap.AlertMasterEnabled = nextNtfy || nextDiscord;
+        _snap.NtfyEnabled = nextNtfy;
+        _snap.DiscordEnabled = nextDiscord;
+        Invalidate();
+
+        try
+        {
+            string payload = channel == "ntfy"
+                ? $"{{\"ntfyEnabled\":{(nextNtfy ? "true" : "false")}}}"
+                : $"{{\"discordEnabled\":{(nextDiscord ? "true" : "false")}}}";
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            await WidgetHttp.PostAsync("http://127.0.0.1:4410/api/alerts/channels", content);
+        }
+        catch
+        {
+            // Next telemetry poll reconciles state automatically
+        }
+    }
+
     private void DrawQuickActionsModule(Graphics g, int x, int y, int w)
     {
         int h = 30;
@@ -1267,6 +1323,36 @@ internal sealed class ZeroFrameMonitorWidget : Form
         DrawActionButton(g, new Rectangle(x + (btnW + gap), y, btnW, h), "Clip F8", "save_replay", false);
         DrawActionButton(g, new Rectangle(x + (btnW + gap) * 2, y, btnW, h), "Mark F10", "bookmark", false);
         DrawActionButton(g, new Rectangle(x + (btnW + gap) * 3, y, btnW, h), "Studio ↗", "open_studio", false);
+
+        // Row 2: Instant 1-click ntfy Phone Push & Discord channel session toggles
+        int row2Y = y + h + 6;
+        int pillH = 24;
+        int pillW = (w - gap) / 2;
+        bool ntfyActive = _snap.AlertMasterEnabled && _snap.NtfyEnabled;
+        bool discordActive = _snap.AlertMasterEnabled && _snap.DiscordEnabled;
+        DrawAlertTogglePill(g, new Rectangle(x, row2Y, pillW, pillH), ntfyActive ? "● Phone ntfy · ON" : "○ Phone ntfy · OFF", "toggle_ntfy", ntfyActive, ColGreen);
+        DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, row2Y, pillW, pillH), discordActive ? "● Discord · ON" : "○ Discord · OFF", "toggle_discord", discordActive, Color.FromArgb(255, 169, 184, 255));
+    }
+
+    private void DrawAlertTogglePill(Graphics g, Rectangle rect, string label, string actionId, bool active, Color activeInk)
+    {
+        _hitboxes.Add((rect, actionId));
+        bool hovered = _hoveredAction == actionId;
+        Color fill = active
+            ? Color.FromArgb(36, activeInk.R, activeInk.G, activeInk.B)
+            : (hovered ? Color.FromArgb(255, 44, 46, 52) : ColCard);
+        Color border = active ? activeInk : (hovered ? ColBlue : ColBorder);
+        Color ink = active ? activeInk : ColMuted;
+
+        using var bg = new SolidBrush(fill);
+        using var pen = new Pen(border, 1f);
+        using var path = CreateRoundedRect(rect, 6);
+        g.FillPath(bg, path);
+        g.DrawPath(pen, path);
+
+        using var brush = new SolidBrush(ink);
+        using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        g.DrawString(label, _fSmall, brush, rect, sf);
     }
 
     private void DrawCard(Graphics g, Rectangle rect)

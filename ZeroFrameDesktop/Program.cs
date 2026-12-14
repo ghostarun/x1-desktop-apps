@@ -179,6 +179,21 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_micHypeItem);
         menu.Items.Add(_gameBoostItem);
+        var trayNtfyItem = new ToolStripMenuItem("Phone Push Alerts (ntfy)") { CheckOnClick = false };
+        var trayDiscordItem = new ToolStripMenuItem("Discord Channel Alerts") { CheckOnClick = false };
+        trayNtfyItem.Click += (_, _) => _ = ToggleAlertChannelFromTrayAsync("ntfy");
+        trayDiscordItem.Click += (_, _) => _ = ToggleAlertChannelFromTrayAsync("discord");
+        menu.Opening += (_, _) =>
+        {
+            var snap = _telemetry?.LatestSnapshot;
+            if (snap != null)
+            {
+                trayNtfyItem.Checked = snap.AlertMasterEnabled && snap.NtfyEnabled;
+                trayDiscordItem.Checked = snap.AlertMasterEnabled && snap.DiscordEnabled;
+            }
+        };
+        menu.Items.Add(trayNtfyItem);
+        menu.Items.Add(trayDiscordItem);
         menu.Items.Add("Open Clips Folder", null, (_, _) => _ = OpenClipsFolderAsync());
         menu.Items.Add("Open FPS Perf Logs", null, (_, _) =>
         {
@@ -757,6 +772,28 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         {
             ShowBalloon("ZeroFrame", $"Could not export diagnostics: {ex.Message}");
         }
+    }
+
+    private async Task ToggleAlertChannelFromTrayAsync(string channel)
+    {
+        try
+        {
+            var snap = _telemetry.LatestSnapshot;
+            bool nextNtfy = snap.AlertMasterEnabled && snap.NtfyEnabled;
+            bool nextDiscord = snap.AlertMasterEnabled && snap.DiscordEnabled;
+            if (channel == "ntfy") nextNtfy = !nextNtfy;
+            else nextDiscord = !nextDiscord;
+
+            string payload = channel == "ntfy"
+                ? $"{{\"ntfyEnabled\":{(nextNtfy ? "true" : "false")}}}"
+                : $"{{\"discordEnabled\":{(nextDiscord ? "true" : "false")}}}";
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            await _http.PostAsync($"{BaseUrl}/api/alerts/channels", content);
+            ShowBalloon("ZeroFrame Alerts", channel == "ntfy"
+                ? $"Phone Push (ntfy) {(nextNtfy ? "ON" : "OFF")} for this session"
+                : $"Discord Alerts {(nextDiscord ? "ON" : "OFF")} for this session");
+        }
+        catch { }
     }
 
     private async Task OpenClipsFolderAsync()

@@ -449,6 +449,15 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                 }
             }
 
+            if (root.TryGetProperty("alertChannels", out var ac) && ac.ValueKind == JsonValueKind.Object)
+            {
+                next.AlertMasterEnabled = GetBool(ac, "enabled", false);
+                next.NtfyEnabled = GetBool(ac, "ntfyEnabled", true);
+                next.NtfyConfigured = GetBool(ac, "ntfyConfigured", false);
+                next.DiscordEnabled = GetBool(ac, "discordEnabled", true);
+                next.DiscordConfigured = GetBool(ac, "discordConfigured", false);
+            }
+
             if (root.TryGetProperty("audioHealth", out var ah) &&
                 ah.TryGetProperty("tracks", out var tracksEl) &&
                 tracksEl.ValueKind == JsonValueKind.Array)

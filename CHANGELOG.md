@@ -12,6 +12,16 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.10.0] — 2026-12-15
+
+**Git tag:** `zeroframe-v6.10.0` · **Matching controller/studio release:** `zeroframe` `v6.10.0`
+
+### Added
+- **Widget & System Tray `ntfy` / `Discord` Session Toggles (`MonitorWidget.cs`, `TelemetryService.cs`, `Program.cs`):**
+  - Added clickable `● Phone ntfy · ON/OFF` and `● Discord · ON/OFF` toggle pills directly inside the 2nd-monitor widget (zero focus steal via `WS_EX_NOACTIVATE`), plus checkable toggles in the widget right-click menu and Windows System Tray menu.
+
+---
+
 ## [ZeroFrameDesktop 6.9.2] — 2026-12-15
 
 **Git tag:** `zeroframe-v6.9.2` · **Matching controller/studio release:** `zeroframe` `v6.9.2`
