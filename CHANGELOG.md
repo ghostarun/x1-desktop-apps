@@ -12,6 +12,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.5.0] — 2026-12-14
+
+**Git tag:** `zeroframe-v6.5.0` · **Matching controller/studio release:** `zeroframe` `v6.5.0`
+
+### Changed
+- **Version Metadata Sync (`ZeroFrameDesktop/ZeroFrame.csproj`):** Synchronized SemVer `6.5.0` (`AssemblyVersion`, `FileVersion`, `InformationalVersion`) alongside ZeroFrame v6.5.0 Smart Event Clips & Idle Analysis Scheduler release.
+
+---
+
 ## [ZeroFrameDesktop 6.4.0] — 2026-12-14
 
 **Git tag:** `zeroframe-v6.4.0` · **Matching controller/studio release:** `zeroframe` `v6.4.0`
