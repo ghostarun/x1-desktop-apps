@@ -12,6 +12,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 7.1.1] — 2026-12-15
+
+**Git tag:** `zeroframe-v7.1.1` · **Matching controller/studio release:** `zeroframe` `v7.1.1`
+
+### Changed
+- **Friends Beta Installer & Version Sync (`ZeroFrame.csproj`, `ZeroFrame-Setup.iss`):** Synced native self-contained `.NET 11` host and Inno Setup installer to `v7.1.1` (`ZeroFrame-Setup-v7.1.1.exe` + Portable ZIP + `SHA256SUMS.txt`).
+
+---
+
 ## [ZeroFrameDesktop 7.1.0] — 2026-12-15
 
 **Git tag:** `zeroframe-v7.1.0` · **Matching controller/studio release:** `zeroframe` `v7.1.0`
