@@ -12,6 +12,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.9.2] — 2026-12-15
+
+**Git tag:** `zeroframe-v6.9.2` · **Matching controller/studio release:** `zeroframe` `v6.9.2`
+
+### Changed
+- **Version Sync & Friends Beta Installer (`ZeroFrame.csproj`):** Synced native host assembly version to `6.9.2.0` to match the `v6.9.2` mid-match OCR timeout fix release package.
+
+---
+
 ## [ZeroFrameDesktop 6.9.1] — 2026-12-15
 
 **Git tag:** `zeroframe-v6.9.1` · **Matching controller/studio release:** `zeroframe` `v6.9.1`
