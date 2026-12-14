@@ -24,6 +24,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.7.1] — 2026-12-14
+
+**Git tag:** `zeroframe-v6.7.1` · **Matching controller/studio release:** `zeroframe` `v6.7.1`
+
+### Changed
+- Synced assembly/runtime version to `6.7.1` and rebuilt self-contained Friends Beta installer & Portable ZIP (`ZeroFrame-Setup-v6.7.1.exe` / `ZeroFrame-Portable-v6.7.1-win-x64.zip`) including Read-Only Match Found & Queue Alerts + 1-click friend setup UX.
+
+---
+
 ## [ZeroFrameDesktop 6.7.0] — 2026-12-14
 
 **Git tag:** `zeroframe-v6.7.0` · **Matching controller/studio release:** `zeroframe` `v6.7.0`

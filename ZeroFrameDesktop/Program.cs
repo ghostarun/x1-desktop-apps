@@ -440,7 +440,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         psi.Environment["ZEROFRAME_PORT"] = Port.ToString();
         psi.Environment["ZEROFRAME_DB_PATH"] = dbPath;
         psi.Environment["ZEROFRAME_PORTABLE_ROOT"] = AppContext.BaseDirectory.TrimEnd('\\');
-        psi.Environment["ZEROFRAME_APP_VERSION"] = "6.7.0";
+        psi.Environment["ZEROFRAME_APP_VERSION"] = "6.7.1";
         psi.Environment["ZEROFRAME_GAME_BOOST_ENABLED"] = _gameBoostItem.Checked ? "true" : "false";
         psi.Environment["SEED_DEMO"] = "false";
 
@@ -725,7 +725,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             {
                 generatedAt = DateTime.UtcNow.ToString("O"),
                 source = "desktop_offline_fallback",
-                appVersion = "6.7.0",
+                appVersion = "6.7.1",
                 os = Environment.OSVersion.VersionString,
                 arch = RuntimeInformation.OSArchitecture.ToString(),
                 controllerRunning = _backendProc is { HasExited: false },
