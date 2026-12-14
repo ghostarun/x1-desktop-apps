@@ -26,6 +26,10 @@ internal sealed class SharedRtssReader : IDisposable
     {
         "overwatch.exe",
         "valorant-win64-shipping.exe",
+        "discovery-e.exe",
+        "discovery-d.exe",
+        "discovery-win64-shipping.exe",
+        "discovery.exe",
         "marvel-win64-shipping.exe",
         "cs2.exe",
         "r5apex.exe"

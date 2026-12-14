@@ -83,7 +83,11 @@ internal static class QueueAlertDesktopActions
 
         // Strictly allow-list supported competitive game windows only
         if (!procName.Equals("Overwatch", StringComparison.OrdinalIgnoreCase) &&
-            !procName.Equals("VALORANT-Win64-Shipping", StringComparison.OrdinalIgnoreCase))
+            !procName.Equals("VALORANT-Win64-Shipping", StringComparison.OrdinalIgnoreCase) &&
+            !procName.Equals("Discovery-e", StringComparison.OrdinalIgnoreCase) &&
+            !procName.Equals("Discovery-d", StringComparison.OrdinalIgnoreCase) &&
+            !procName.Equals("Discovery-Win64-Shipping", StringComparison.OrdinalIgnoreCase) &&
+            !procName.Equals("Discovery", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }

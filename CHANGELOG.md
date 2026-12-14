@@ -12,6 +12,17 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.9.0] — 2026-12-15
+
+**Git tag:** `zeroframe-v6.9.0` · **Matching controller/studio release:** `zeroframe` `v6.9.0`
+
+### Added
+- **THE FINALS Native Host Support:**
+  - Protected `Discovery`, `Discovery-e`, `Discovery-d`, `Discovery-Win64-Shipping`, and `EasyAntiCheat_EOS` in `GameBoostService.cs`.
+  - Added `Discovery*` binaries to RTSS preferred game detection (`TelemetryService.cs`) and read-only Match Found auto-focus allowlist (`QueueAlertService.cs`).
+
+---
+
 ## [X1AppHost 1.0.0] — 2026-12-14
 
 **Git tag:** `x1-apphost-v1.0.0`
