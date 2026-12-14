@@ -12,6 +12,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.9.1] — 2026-12-15
+
+**Git tag:** `zeroframe-v6.9.1` · **Matching controller/studio release:** `zeroframe` `v6.9.1`
+
+### Changed
+- **Transparent Symbol-Only `ZeroFrame.ico`:** Rebuilt 6-size 32-bit RGBA `.ico` (16/24/32/48/64/256px) with un-premultiplied transparent alpha — no black square background on taskbar, tray, or desktop shortcuts.
+
+---
+
 ## [ZeroFrameDesktop 6.9.0] — 2026-12-15
 
 **Git tag:** `zeroframe-v6.9.0` · **Matching controller/studio release:** `zeroframe` `v6.9.0`
