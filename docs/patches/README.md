@@ -1,0 +1,21 @@
+# X1 Native Desktop Wrappers — Patch Update Logs & Release Process
+
+This directory indexes releases for `desktop-apps` (`ZeroFrameDesktop` and `LogPoseDesktop`).
+
+## Patch Index
+
+| App & Version | Date | Scope | Git Tag | Detailed Patch Log |
+| :--- | :---: | :--- | :--- | :--- |
+| **ZeroFrameDesktop v6.4.0** | 2026-12-14 | Vanguard-Safe GameBoost (`vgtray`/`vgc`, `RiotClient*` skip in Valorant), OneDrive OW2 Config Audit & SemVer Assembly Metadata | `zeroframe-v6.4.0` | [`zeroframe/docs/patches/v6.4.0-valorant-parity-and-studio-v6.md`](../../../zeroframe/docs/patches/v6.4.0-valorant-parity-and-studio-v6.md) |
+| **ZeroFrameDesktop v6.3.0** | 2026-12-14 | Decoupled `TelemetryService` + `SharedRtssReader`, Journaled `GameBoostService`, Buffered `PerfLogger`, Deadlock-Safe `MicHypeMonitor` | included in `zeroframe-v6.4.0` | [`zeroframe/docs/patches/v6.3.0-max-fps-backend.md`](../../../zeroframe/docs/patches/v6.3.0-max-fps-backend.md) |
+| **ZeroFrameDesktop v6.2.0** | 2026-12-14 | Opaque `DISPLAY2` Widget, `PerfLogger`, Focus-Steal Autopsy & `MicHypeMonitor` Baseline | `zeroframe-v6.2.0` | Baseline commit (`13aba3b`) |
+| **LogPoseDesktop v5.1.0** | 2026-12-14 | Native WebView2 Tray Host, JobObject Lifecycle & Gaming-Aware Hydration Reminders Baseline | `logpose-v5.1.0` | [`log-pose/docs/patches/v5.1.0-baseline-and-changelog.md`](../../../log-pose/docs/patches/v5.1.0-baseline-and-changelog.md) |
+
+---
+
+## Mandatory Release & Version Control Workflow
+
+1. Sync `<Version>`, `<AssemblyVersion>`, `<FileVersion>`, and `<InformationalVersion>` in the target `.csproj`.
+2. Update `desktop-apps/CHANGELOG.md`, add a row to this index, and update the root `CHANGELOG.md` fleet matrix.
+3. Publish (only when no game is running) to `G:\dev\projects\t3\x1-local-repair\release\<App>`.
+4. Commit and create an app-scoped annotated tag (`zeroframe-vX.Y.Z` or `logpose-vX.Y.Z`), then `git push origin main --tags`.
