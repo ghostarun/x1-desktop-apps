@@ -92,12 +92,12 @@ internal sealed class GameBoostService : IDisposable
 
     private readonly string _journalPath;
     private readonly object _lock = new();
-    private bool _enabled = true;
+    private bool _enabled = false;
     private bool _boostActive;
     private GameBoostJournal? _activeJournal;
     private bool _disposed;
 
-    public GameBoostService(string appDataDir, bool enabled = true)
+    public GameBoostService(string appDataDir, bool enabled = false)
     {
         _journalPath = Path.Combine(appDataDir, "boost-journal.json");
         _enabled = enabled;
@@ -146,10 +146,11 @@ internal sealed class GameBoostService : IDisposable
         try
         {
             string? oneDrive = Environment.GetEnvironmentVariable("OneDrive");
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             string[] candidates =
             {
                 !string.IsNullOrEmpty(oneDrive) ? Path.Combine(oneDrive, "Documents", "Overwatch", "Settings", "Settings_v0.ini") : "",
-                @"E:\OneDrive\Documents\Overwatch\Settings\Settings_v0.ini",
+                Path.Combine(userProfile, "OneDrive", "Documents", "Overwatch", "Settings", "Settings_v0.ini"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Overwatch", "Settings", "Settings_v0.ini")
             };
             string? iniPath = candidates.FirstOrDefault(p => !string.IsNullOrEmpty(p) && File.Exists(p));

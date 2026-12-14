@@ -24,6 +24,21 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.6.0] — 2026-12-14
+
+**Git tag:** `zeroframe-v6.6.0` · **Matching controller/studio release:** `zeroframe` `v6.6.0`
+
+### Added
+- **Zero-Dependency Portable & Inno Setup Packaging (`ZeroFrame-Setup.iss`, `Program.cs`, `ZeroFrame.csproj`):**
+  - Switched release distribution to self-contained `.NET 11` `win-x64` (`ZeroFrame.exe`) with relative-first discovery for bundled `runtime\node\node.exe`, `runtime\ffmpeg\`, and `app\controller\dist\src\index.js` (zero hardcoded Scoop/dev paths).
+  - Added Inno Setup 6/7 installer (`ZeroFrame-Setup-v6.6.0.exe`) with WebView2 Runtime check, Desktop/Start Menu shortcuts, and clean uninstaller preserving clips & SQLite DB.
+  - Added rotating controller daemon log (`%LOCALAPPDATA%\ZeroFrame\logs\controller.log`), graceful WebView2 missing-runtime prompt (with instant browser fallback), and Tray menu **`Export Diagnostics ZIP (Support)`** (calls controller endpoint with native C# redacted fallback).
+
+### Changed
+- **Friends Beta Safe Defaults (`Program.cs`, `GameBoostService.cs`):** Defaulted `Auto Game Boost` to **OFF** on fresh installs (persisted in `%LOCALAPPDATA%\ZeroFrame\desktop-prefs.json` when opted in) and removed hardcoded `E:\OneDrive` fallback.
+
+---
+
 ## [ZeroFrameDesktop 6.5.6] — 2026-12-14
 
 **Git tag:** `zeroframe-v6.5.6` · **Matching controller/studio release:** `zeroframe` `v6.5.6`

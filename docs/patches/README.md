@@ -6,6 +6,8 @@ This directory indexes releases for `desktop-apps` (`ZeroFrameDesktop` and `LogP
 
 | App & Version | Date | Scope | Git Tag | Detailed Patch Log |
 | :--- | :---: | :--- | :--- | :--- |
+| **ZeroFrameDesktop v6.6.0** | 2026-12-14 | Self-Contained `.NET 11` Friends Beta Packaging, Relative Bundled Runtime, Inno Setup Installer, Opt-In GameBoost Default OFF & Tray Diagnostics ZIP | `zeroframe-v6.6.0` | [`zeroframe/docs/patches/v6.6.0-friends-beta-packaging-preflight-diagnostics.md`](../../../zeroframe/docs/patches/v6.6.0-friends-beta-packaging-preflight-diagnostics.md) |
+| **ZeroFrameDesktop v6.5.6** | 2026-12-14 | Widget Recording Status & Clips Count in All 3 Modes + Native 32-Bit DIB Taskbar Icon | `zeroframe-v6.5.6` | [`zeroframe/docs/patches/v6.5.6-widget-all-modes-and-taskbar-icon.md`](../../../zeroframe/docs/patches/v6.5.6-widget-all-modes-and-taskbar-icon.md) |
 | **X1AppHost v1.0.0** | 2026-12-14 | Generic Native WebView2 Launcher Host for All 7 Web Apps + Desktop `X1 Apps` Suite Installer | `x1-apphost-v1.0.0` | `desktop-apps/CHANGELOG.md` |
 | **ZeroFrameDesktop v6.4.0** | 2026-12-14 | Vanguard-Safe GameBoost (`vgtray`/`vgc`, `RiotClient*` skip in Valorant), OneDrive OW2 Config Audit & SemVer Assembly Metadata | `zeroframe-v6.4.0` | [`zeroframe/docs/patches/v6.4.0-valorant-parity-and-studio-v6.md`](../../../zeroframe/docs/patches/v6.4.0-valorant-parity-and-studio-v6.md) |
 | **ZeroFrameDesktop v6.3.0** | 2026-12-14 | Decoupled `TelemetryService` + `SharedRtssReader`, Journaled `GameBoostService`, Buffered `PerfLogger`, Deadlock-Safe `MicHypeMonitor` | included in `zeroframe-v6.4.0` | [`zeroframe/docs/patches/v6.3.0-max-fps-backend.md`](../../../zeroframe/docs/patches/v6.3.0-max-fps-backend.md) |

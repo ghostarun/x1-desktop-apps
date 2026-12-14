@@ -1,6 +1,7 @@
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.IO.Compression;
 using System.IO.Pipes;
 using System.Net.Http;
 using System.Runtime.InteropServices;
@@ -78,12 +79,22 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     private readonly CancellationTokenSource _cts = new();
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(5) };
     private readonly string _appDataDir;
+    private readonly string _desktopPrefsPath;
+    private readonly string _controllerLogPath;
+    private readonly object _logLock = new();
     private readonly string _serverEntry;
     private readonly string _nodeExe;
+    private readonly string? _ffmpegDir;
     private readonly JobObject _job = new();
     private Process? _backendProc;
     private ZeroFrameStudioForm? _studioForm;
     private bool _isQuitting;
+
+    private sealed class DesktopPreferences
+    {
+        public bool GameBoostEnabled { get; set; } = false; // Opt-in on fresh installs (Friends Beta safe default)
+        public bool MicHypeEnabled { get; set; } = true;
+    }
 
     public ZeroFrameTrayContext(bool startInTray, bool forceShowWidget = false)
     {
@@ -93,10 +104,14 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             "ZeroFrame"
         );
         Directory.CreateDirectory(_appDataDir);
+        _desktopPrefsPath = Path.Combine(_appDataDir, "desktop-prefs.json");
+        _controllerLogPath = Path.Combine(_appDataDir, "logs", "controller.log");
 
+        var desktopPrefs = LoadDesktopPreferences(_desktopPrefsPath);
         var cfg = LoadLaunchConfig();
         _serverEntry = cfg.ServerEntry;
         _nodeExe = cfg.NodeExe;
+        _ffmpegDir = cfg.FfmpegDir;
 
         _appIcon = CreateZeroFrameIcon();
 
@@ -110,25 +125,35 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         _micHypeItem = new ToolStripMenuItem("Vocal Detector (Laugh / Rage / Hype)")
         {
             CheckOnClick = true,
-            Checked = true
+            Checked = desktopPrefs.MicHypeEnabled
         };
         _micHypeItem.Click += (_, _) =>
         {
             _micMonitor.SetEnabled(_micHypeItem.Checked);
+            SaveDesktopPreferences(_desktopPrefsPath, new DesktopPreferences
+            {
+                GameBoostEnabled = _gameBoostItem.Checked,
+                MicHypeEnabled = _micHypeItem.Checked
+            });
             ShowBalloon("ZeroFrame", _micHypeItem.Checked ? "Vocal detector (Laugh / Rage / Hype) armed." : "Vocal detector paused.");
         };
 
-        _gameBoostItem = new ToolStripMenuItem("Auto Game Boost (Max-FPS)")
+        _gameBoostItem = new ToolStripMenuItem("Auto Game Boost (Optional Max-FPS)")
         {
             CheckOnClick = true,
-            Checked = true
+            Checked = desktopPrefs.GameBoostEnabled
         };
         _gameBoostItem.Click += (_, _) =>
         {
             _gameBoost.SetEnabled(_gameBoostItem.Checked);
+            SaveDesktopPreferences(_desktopPrefsPath, new DesktopPreferences
+            {
+                GameBoostEnabled = _gameBoostItem.Checked,
+                MicHypeEnabled = _micHypeItem.Checked
+            });
             ShowBalloon("ZeroFrame", _gameBoostItem.Checked
                 ? "Auto Game Boost armed (lowers background apps & pauses wallpaper in-game, fully reversible)."
-                : "Auto Game Boost paused (all priorities restored).");
+                : "Auto Game Boost off (all priorities restored).");
         };
 
         _widgetItem = new ToolStripMenuItem("2nd-Monitor Telemetry Widget")
@@ -164,6 +189,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             }
             catch { }
         });
+        menu.Items.Add("Export Diagnostics ZIP (Support)", null, (_, _) => _ = ExportDiagnosticsZipAsync());
         menu.Items.Add(_startupItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Quit ZeroFrame", null, (_, _) => QuitApp());
@@ -188,6 +214,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         _micMonitor = new MicHypeMonitor((kind, peakDb, baselineDb, deltaDb, durationMs, burstCount, clipRatio, confidence) =>
             _ = SendMicHypeEventAsync(kind, peakDb, baselineDb, deltaDb, durationMs, burstCount, clipRatio, confidence)
         );
+        _micMonitor.SetEnabled(_micHypeItem.Checked);
         _micMonitor.Start();
 
         StartIpcListener();
@@ -243,16 +270,56 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         }
     }
 
-    private sealed record LaunchConfig(string ServerEntry, string NodeExe);
+    private sealed record LaunchConfig(string ServerEntry, string NodeExe, string? FfmpegDir);
+
+    private static DesktopPreferences LoadDesktopPreferences(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                var loaded = JsonSerializer.Deserialize<DesktopPreferences>(File.ReadAllText(path));
+                if (loaded != null) return loaded;
+            }
+        }
+        catch
+        {
+            // ignore corrupted prefs and fall back to safe defaults
+        }
+        return new DesktopPreferences();
+    }
+
+    private static void SaveDesktopPreferences(string path, DesktopPreferences prefs)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, JsonSerializer.Serialize(prefs, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch
+        {
+            // non-fatal
+        }
+    }
+
+    private static string ResolveRelativePath(string baseDir, string candidate)
+    {
+        if (Path.IsPathRooted(candidate)) return candidate;
+        return Path.GetFullPath(Path.Combine(baseDir, candidate));
+    }
 
     private static LaunchConfig LoadLaunchConfig()
     {
         string exeDir = AppContext.BaseDirectory;
         string cfgPath = Path.Combine(exeDir, "app-config.json");
-        string defaultServer = Path.GetFullPath(
-            Path.Combine(exeDir, "..", "..", "zeroframe", "controller", "dist", "src", "index.js")
-        );
-        string defaultNode = FindNodeExe();
+
+        // 1. Portable / Installed bundled layout FIRST (zero dev-machine assumptions!)
+        string bundledServer = Path.GetFullPath(Path.Combine(exeDir, "app", "controller", "dist", "src", "index.js"));
+        string devFallbackServer = Path.GetFullPath(Path.Combine(exeDir, "..", "..", "zeroframe", "controller", "dist", "src", "index.js"));
+        string defaultServer = File.Exists(bundledServer) ? bundledServer : devFallbackServer;
+
+        string defaultNode = FindNodeExe(exeDir);
+        string? defaultFfmpegDir = FindFfmpegDir(exeDir);
 
         if (File.Exists(cfgPath))
         {
@@ -260,30 +327,42 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             {
                 using var doc = JsonDocument.Parse(File.ReadAllText(cfgPath));
                 var root = doc.RootElement;
-                string s = root.TryGetProperty("serverEntry", out var se) && se.GetString() is { Length: > 0 } sv
-                    ? sv
-                    : defaultServer;
-                string n = root.TryGetProperty("nodeExe", out var ne) && ne.GetString() is { Length: > 0 } nv && File.Exists(nv)
-                    ? nv
-                    : defaultNode;
-                return new LaunchConfig(s, n);
+                string s = defaultServer;
+                if (root.TryGetProperty("serverEntry", out var se) && se.GetString() is { Length: > 0 } sv)
+                {
+                    string resolved = ResolveRelativePath(exeDir, sv);
+                    if (File.Exists(resolved)) s = resolved;
+                }
+                string n = defaultNode;
+                if (root.TryGetProperty("nodeExe", out var ne) && ne.GetString() is { Length: > 0 } nv)
+                {
+                    string resolved = ResolveRelativePath(exeDir, nv);
+                    if (File.Exists(resolved)) n = resolved;
+                }
+                string? ff = defaultFfmpegDir;
+                if (root.TryGetProperty("ffmpegDir", out var fe) && fe.GetString() is { Length: > 0 } fv)
+                {
+                    string resolved = ResolveRelativePath(exeDir, fv);
+                    if (File.Exists(Path.Combine(resolved, "ffmpeg.exe"))) ff = resolved;
+                }
+                return new LaunchConfig(s, n, ff);
             }
             catch
             {
-                // fallback
+                // fallback to bundled defaults
             }
         }
 
-        return new LaunchConfig(defaultServer, defaultNode);
+        return new LaunchConfig(defaultServer, defaultNode, defaultFfmpegDir);
     }
 
-    private static string FindNodeExe()
+    private static string FindNodeExe(string exeDir)
     {
         string[] candidates =
         {
-            @"G:\dev\scoop\apps\nodejs-lts\current\node.exe",
-            @"C:\Program Files\nodejs\node.exe",
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @"scoop\shims\node.exe")
+            Path.Combine(exeDir, "runtime", "node", "node.exe"),
+            Path.Combine(exeDir, "node.exe"),
+            @"C:\Program Files\nodejs\node.exe"
         };
         foreach (var c in candidates)
         {
@@ -292,13 +371,50 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         return "node";
     }
 
+    private static string? FindFfmpegDir(string exeDir)
+    {
+        string[] candidates =
+        {
+            Path.Combine(exeDir, "runtime", "ffmpeg"),
+            Path.Combine(exeDir, "ffmpeg")
+        };
+        foreach (var dir in candidates)
+        {
+            if (File.Exists(Path.Combine(dir, "ffmpeg.exe"))) return dir;
+        }
+        return null;
+    }
+
+    private void AppendControllerLog(string stream, string? line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return;
+        lock (_logLock)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_controllerLogPath)!);
+                if (File.Exists(_controllerLogPath) && new FileInfo(_controllerLogPath).Length > 512 * 1024)
+                {
+                    string prev = _controllerLogPath + ".1";
+                    if (File.Exists(prev)) File.Delete(prev);
+                    File.Move(_controllerLogPath, prev);
+                }
+                File.AppendAllText(_controllerLogPath, $"[{DateTime.UtcNow:O}] [{stream}] {line}{Environment.NewLine}");
+            }
+            catch
+            {
+                // never throw from logging
+            }
+        }
+    }
+
     private void EnsureBackendStarted()
     {
         if (IsBackendHealthySync()) return;
         if (!File.Exists(_serverEntry))
         {
             MessageBox.Show(
-                $"ZeroFrame controller entry not found:\n{_serverEntry}",
+                $"ZeroFrame controller entry not found:\n{_serverEntry}\n\nPlease re-install ZeroFrame or extract the full portable folder.",
                 "ZeroFrame",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error
@@ -322,11 +438,38 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         psi.Environment["ZEROFRAME_HOST"] = "127.0.0.1";
         psi.Environment["ZEROFRAME_PORT"] = Port.ToString();
         psi.Environment["ZEROFRAME_DB_PATH"] = dbPath;
+        psi.Environment["ZEROFRAME_PORTABLE_ROOT"] = AppContext.BaseDirectory.TrimEnd('\\');
+        psi.Environment["ZEROFRAME_APP_VERSION"] = "6.6.0";
+        psi.Environment["ZEROFRAME_GAME_BOOST_ENABLED"] = _gameBoostItem.Checked ? "true" : "false";
         psi.Environment["SEED_DEMO"] = "false";
+
+        // Prepend bundled runtime/ffmpeg and runtime/node to PATH so ZeroFrame needs ZERO external PATH dependencies
+        var pathParts = new List<string>();
+        if (!string.IsNullOrEmpty(_ffmpegDir) && Directory.Exists(_ffmpegDir))
+        {
+            pathParts.Add(_ffmpegDir);
+            psi.Environment["ZEROFRAME_FFMPEG_DIR"] = _ffmpegDir;
+            string ffBin = Path.Combine(_ffmpegDir, "ffmpeg.exe");
+            string fpBin = Path.Combine(_ffmpegDir, "ffprobe.exe");
+            if (File.Exists(ffBin)) psi.Environment["ZEROFRAME_FFMPEG_BIN"] = ffBin;
+            if (File.Exists(fpBin)) psi.Environment["ZEROFRAME_FFPROBE_BIN"] = fpBin;
+        }
+        string? nodeDir = Path.GetDirectoryName(_nodeExe);
+        if (!string.IsNullOrEmpty(nodeDir) && Directory.Exists(nodeDir))
+        {
+            pathParts.Add(nodeDir);
+        }
+        if (pathParts.Count > 0)
+        {
+            string existingPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+            psi.Environment["PATH"] = string.Join(";", pathParts) + (string.IsNullOrEmpty(existingPath) ? "" : ";" + existingPath);
+        }
 
         _backendProc = Process.Start(psi);
         if (_backendProc != null)
         {
+            _backendProc.OutputDataReceived += (_, e) => AppendControllerLog("OUT", e.Data);
+            _backendProc.ErrorDataReceived += (_, e) => AppendControllerLog("ERR", e.Data);
             _backendProc.BeginOutputReadLine();
             _backendProc.BeginErrorReadLine();
             _job.AssignProcess(_backendProc);
@@ -532,6 +675,89 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         }
     }
 
+    private async Task ExportDiagnosticsZipAsync()
+    {
+        try
+        {
+            using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+            var resp = await _http.PostAsync($"{BaseUrl}/api/system/diagnostics/export", content);
+            if (resp.IsSuccessStatusCode)
+            {
+                string body = await resp.Content.ReadAsStringAsync();
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("zipPath", out var zp) && zp.GetString() is { Length: > 0 } zipPath && File.Exists(zipPath))
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{zipPath}\"") { UseShellExecute = true });
+                    ShowBalloon("ZeroFrame Diagnostics Ready", $"Saved redacted ZIP ({Path.GetFileName(zipPath)}). Drop it into Discord for support!");
+                    return;
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to native offline fallback ZIP builder
+        }
+
+        // Offline fallback: package redacted local logs directly in C# even if controller is down
+        try
+        {
+            string outDir = Path.Combine(_appDataDir, "diagnostics");
+            Directory.CreateDirectory(outDir);
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            string zipPath = Path.Combine(outDir, $"ZeroFrame-Diagnostics-{stamp}.zip");
+            string staging = Path.Combine(Path.GetTempPath(), $"zf_diag_{stamp}");
+            Directory.CreateDirectory(staging);
+
+            string userName = Environment.UserName ?? "";
+            string Redact(string text)
+            {
+                if (string.IsNullOrEmpty(text)) return text;
+                string r = text;
+                if (!string.IsNullOrEmpty(userName))
+                {
+                    r = r.Replace($@"Users\{userName}", @"Users\<REDACTED>", StringComparison.OrdinalIgnoreCase);
+                }
+                return r;
+            }
+
+            string summary = JsonSerializer.Serialize(new
+            {
+                generatedAt = DateTime.UtcNow.ToString("O"),
+                source = "desktop_offline_fallback",
+                appVersion = "6.6.0",
+                os = Environment.OSVersion.VersionString,
+                arch = RuntimeInformation.OSArchitecture.ToString(),
+                controllerRunning = _backendProc is { HasExited: false },
+                nodeBundled = _nodeExe.StartsWith(AppContext.BaseDirectory, StringComparison.OrdinalIgnoreCase),
+                ffmpegBundled = !string.IsNullOrEmpty(_ffmpegDir)
+            }, new JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllText(Path.Combine(staging, "summary.json"), Redact(summary));
+
+            foreach (var src in new[] { _controllerLogPath, _desktopPrefsPath, Path.Combine(_appDataDir, "widget-prefs.json"), Path.Combine(_perfLogger.LogDirectory, "latest-summary.json") })
+            {
+                if (File.Exists(src))
+                {
+                    try
+                    {
+                        File.WriteAllText(Path.Combine(staging, Path.GetFileName(src)), Redact(File.ReadAllText(src)));
+                    }
+                    catch { }
+                }
+            }
+
+            if (File.Exists(zipPath)) File.Delete(zipPath);
+            ZipFile.CreateFromDirectory(staging, zipPath, CompressionLevel.Optimal, false);
+            try { Directory.Delete(staging, true); } catch { }
+
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{zipPath}\"") { UseShellExecute = true });
+            ShowBalloon("ZeroFrame Diagnostics Ready", $"Saved redacted ZIP ({Path.GetFileName(zipPath)}). Drop it into Discord!");
+        }
+        catch (Exception ex)
+        {
+            ShowBalloon("ZeroFrame", $"Could not export diagnostics: {ex.Message}");
+        }
+    }
+
     private async Task OpenClipsFolderAsync()
     {
         try
@@ -717,16 +943,45 @@ internal sealed class ZeroFrameStudioForm : Form
 
     private async Task InitWebViewAsync()
     {
-        Directory.CreateDirectory(_userDataFolder);
-        var env = await CoreWebView2Environment.CreateAsync(null, _userDataFolder);
-        await _webView.EnsureCoreWebView2Async(env);
+        try
+        {
+            string? runtimeVer = null;
+            try { runtimeVer = CoreWebView2Environment.GetAvailableBrowserVersionString(); } catch { }
+            if (string.IsNullOrWhiteSpace(runtimeVer))
+            {
+                throw new WebView2RuntimeNotFoundException();
+            }
 
-        _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
-        _webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
-        _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
-        _webView.CoreWebView2.WebMessageReceived += (_, e) => HandleWebMessage(e.WebMessageAsJson);
+            Directory.CreateDirectory(_userDataFolder);
+            var env = await CoreWebView2Environment.CreateAsync(null, _userDataFolder);
+            await _webView.EnsureCoreWebView2Async(env);
 
-        _webView.CoreWebView2.Navigate(_url);
+            _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
+            _webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
+            _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
+            _webView.CoreWebView2.WebMessageReceived += (_, e) => HandleWebMessage(e.WebMessageAsJson);
+
+            _webView.CoreWebView2.Navigate(_url);
+        }
+        catch (WebView2RuntimeNotFoundException)
+        {
+            var choice = MessageBox.Show(
+                "Microsoft Edge WebView2 Runtime is required for the built-in ZeroFrame Studio window.\n\n" +
+                "Click YES to open ZeroFrame Studio in your regular browser right now (works immediately!), or NO to open Microsoft's official WebView2 download page.",
+                "ZeroFrame — WebView2 Runtime Needed",
+                MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Information
+            );
+            if (choice == DialogResult.Yes)
+            {
+                Process.Start(new ProcessStartInfo(_url) { UseShellExecute = true });
+            }
+            else if (choice == DialogResult.No)
+            {
+                Process.Start(new ProcessStartInfo("https://go.microsoft.com/fwlink/p/?LinkId=2124703") { UseShellExecute = true });
+            }
+            BeginInvoke(Close);
+        }
     }
 
     private void HandleWebMessage(string rawJson)
