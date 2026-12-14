@@ -440,7 +440,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         psi.Environment["ZEROFRAME_PORT"] = Port.ToString();
         psi.Environment["ZEROFRAME_DB_PATH"] = dbPath;
         psi.Environment["ZEROFRAME_PORTABLE_ROOT"] = AppContext.BaseDirectory.TrimEnd('\\');
-        psi.Environment["ZEROFRAME_APP_VERSION"] = "6.7.1";
+        psi.Environment["ZEROFRAME_APP_VERSION"] = "6.8.0";
         psi.Environment["ZEROFRAME_GAME_BOOST_ENABLED"] = _gameBoostItem.Checked ? "true" : "false";
         psi.Environment["SEED_DEMO"] = "false";
 
@@ -725,7 +725,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             {
                 generatedAt = DateTime.UtcNow.ToString("O"),
                 source = "desktop_offline_fallback",
-                appVersion = "6.7.1",
+                appVersion = "6.8.0",
                 os = Environment.OSVersion.VersionString,
                 arch = RuntimeInformation.OSArchitecture.ToString(),
                 controllerRunning = _backendProc is { HasExited: false },
@@ -1042,9 +1042,31 @@ internal sealed class ZeroFrameStudioForm : Form
             }
             else if (type == "openExternalUrl" && root.TryGetProperty("url", out var uProp) && uProp.GetString() is { Length: > 0 } extUrl)
             {
-                if (extUrl.StartsWith("http://127.0.0.1:4410", StringComparison.OrdinalIgnoreCase))
+                bool allowed =
+                    extUrl.StartsWith("http://127.0.0.1:4410", StringComparison.OrdinalIgnoreCase) ||
+                    extUrl.StartsWith("https://obsproject.com/", StringComparison.OrdinalIgnoreCase) ||
+                    extUrl.StartsWith("https://www.guru3d.com/", StringComparison.OrdinalIgnoreCase) ||
+                    extUrl.StartsWith("https://www.msi.com/", StringComparison.OrdinalIgnoreCase) ||
+                    extUrl.StartsWith("https://github.com/ghostarun/zeroframe-releases", StringComparison.OrdinalIgnoreCase) ||
+                    extUrl.StartsWith("https://ntfy.sh/", StringComparison.OrdinalIgnoreCase);
+                if (allowed)
                 {
                     Process.Start(new ProcessStartInfo(extUrl) { UseShellExecute = true });
+                }
+            }
+            else if (type == "launchInstaller" && root.TryGetProperty("path", out var instProp) && instProp.GetString() is { Length: > 0 } instPath)
+            {
+                string expectedDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ZeroFrame",
+                    "updates"
+                );
+                string fullInst = Path.GetFullPath(instPath);
+                if (File.Exists(fullInst) &&
+                    fullInst.StartsWith(expectedDir, StringComparison.OrdinalIgnoreCase) &&
+                    fullInst.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    Process.Start(new ProcessStartInfo(fullInst) { UseShellExecute = true });
                 }
             }
             else if (type == "pickVideoFile")

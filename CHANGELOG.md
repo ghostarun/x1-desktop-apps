@@ -24,6 +24,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.8.0] — 2026-12-14
+
+**Git tag:** `zeroframe-v6.8.0` · **Matching controller/studio release:** `zeroframe` `v6.8.0`
+
+### Added
+- **Allowlisted External Download & Verified Installer Bridge (`Program.cs`):** Added strict allowlist for official OBS, RTSS, ntfy, and `ghostarun/zeroframe-releases` links plus `launchInstaller` bridge restricted strictly to `%LOCALAPPDATA%\ZeroFrame\updates\*.exe` for 1-click SHA-256 verified updates.
+
+---
+
 ## [ZeroFrameDesktop 6.7.1] — 2026-12-14
 
 **Git tag:** `zeroframe-v6.7.1` · **Matching controller/studio release:** `zeroframe` `v6.7.1`
