@@ -624,14 +624,14 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         ExitThread();
     }
 
-    private static Icon CreateZeroFrameIcon()
+    internal static Icon CreateZeroFrameIcon(int size = 32)
     {
         try
         {
             string icoPath = Path.Combine(AppContext.BaseDirectory, "ZeroFrame.ico");
             if (File.Exists(icoPath))
             {
-                return new Icon(icoPath);
+                return new Icon(icoPath, size, size);
             }
             if (!string.IsNullOrEmpty(Environment.ProcessPath) && File.Exists(Environment.ProcessPath))
             {
@@ -670,25 +670,40 @@ internal sealed class ZeroFrameStudioForm : Form
     private readonly string _url;
     private readonly string _userDataFolder;
     private readonly Action? _onWidgetPrefsUpdated;
+    private readonly Icon _smallIcon;
+    private readonly Icon _bigIcon;
 
     public ZeroFrameStudioForm(string url, string userDataFolder, Icon icon, Action? onWidgetPrefsUpdated = null)
     {
         _url = url;
         _userDataFolder = userDataFolder;
         _onWidgetPrefsUpdated = onWidgetPrefsUpdated;
+        _smallIcon = ZeroFrameTrayContext.CreateZeroFrameIcon(16);
+        _bigIcon = ZeroFrameTrayContext.CreateZeroFrameIcon(48);
 
         Text = "ZeroFrame";
-        Icon = icon;
+        Icon = _bigIcon;
         Width = 1260;
         Height = 820;
         MinimumSize = new Size(860, 560);
         StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Color.FromArgb(16, 17, 19);
+        BackColor = Color.FromArgb(0, 0, 0);
 
         _webView = new WebView2 { Dock = DockStyle.Fill };
         Controls.Add(_webView);
 
-        HandleCreated += (_, _) => NativeMethods.SetImmersiveDarkMode(Handle, true);
+        HandleCreated += (_, _) =>
+        {
+            NativeMethods.SetImmersiveDarkMode(Handle, true);
+            // Explicitly push crisp 16x16 + 48x48 icons to Win32 taskbar & titlebar
+            NativeMethods.SendMessage(Handle, NativeMethods.WmSetIcon, (IntPtr)NativeMethods.IconSmall, _smallIcon.Handle);
+            NativeMethods.SendMessage(Handle, NativeMethods.WmSetIcon, (IntPtr)NativeMethods.IconBig, _bigIcon.Handle);
+        };
+        FormClosed += (_, _) =>
+        {
+            _smallIcon.Dispose();
+            _bigIcon.Dispose();
+        };
         Resize += (_, _) =>
         {
             // Minimizing disposes to zero-footprint tray too so it never lingers on taskbar or holds WebView2 GPU RAM
@@ -1312,6 +1327,13 @@ internal static class NativeMethods
 
     [DllImport("winmm.dll")]
     internal static extern uint waveInClose(IntPtr hWaveIn);
+
+    internal const int WmSetIcon = 0x0080;
+    internal const int IconSmall = 0;
+    internal const int IconBig = 1;
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    internal static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);

@@ -244,9 +244,10 @@ internal sealed class ZeroFrameMonitorWidget : Form
     private bool _lastKnownGameRunning;
 
     public bool ShouldBeVisibleNow(bool gameRunning) =>
-        _prefs.Visible &&
-        !string.Equals(_prefs.TelemetryMode, "zero_impact", StringComparison.OrdinalIgnoreCase) &&
-        (!_prefs.OnlyShowInGame || gameRunning);
+        _prefs.Visible && (!_prefs.OnlyShowInGame || gameRunning);
+
+    private bool IsZeroImpact() =>
+        string.Equals(_prefs.TelemetryMode, "zero_impact", StringComparison.OrdinalIgnoreCase);
 
     public void SyncVisibilityForGameState(bool gameRunning)
     {
@@ -296,11 +297,6 @@ internal sealed class ZeroFrameMonitorWidget : Form
         if (forceOverrideInGame)
         {
             _prefs.OnlyShowInGame = false;
-        }
-        if (string.Equals(_prefs.TelemetryMode, "zero_impact", StringComparison.OrdinalIgnoreCase))
-        {
-            _prefs.TelemetryMode = "live_metrics";
-            _telemetry.SetTelemetryMode(_prefs.TelemetryMode);
         }
         _prefs.Save(_prefsPath);
         _prefsLastWriteUtc = File.Exists(_prefsPath) ? File.GetLastWriteTimeUtc(_prefsPath) : DateTime.UtcNow;
@@ -386,14 +382,16 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
     private int ComputeDesiredHeight()
     {
-        if (_prefs.CompactMode) return 104;
+        if (IsZeroImpact()) return 90;
+        if (_prefs.CompactMode) return 108;
         int h = 44; // header
         if (_prefs.ShowFpsGraph) h += 134;
         if (_prefs.ShowCaptureStats) h += 58;
         if (_prefs.ShowAudioMeters) h += 64;
         if (_prefs.ShowSessionStrip) h += 52;
+        else h += 38; // Always keep lightweight clips-count strip visible during game
         if (_prefs.ShowQuickActions) h += 42;
-        return Math.Max(72, h + 10);
+        return Math.Max(90, h + 10);
     }
 
     private void RefreshLayoutHeight()
@@ -762,8 +760,14 @@ internal sealed class ZeroFrameMonitorWidget : Form
         int innerW = Width - pad * 2;
         int y = 11;
 
-        // ─── HEADER BAR ────────────────────────────────────────────────────
+        // ─── HEADER BAR (Always shows live Recording Status + Match State) ───
         y = DrawHeader(g, pad, y, innerW);
+
+        if (IsZeroImpact())
+        {
+            DrawClipsStatusStrip(g, pad, y + 6, innerW, modeTag: "ZERO IMPACT");
+            return;
+        }
 
         if (_prefs.CompactMode)
         {
@@ -789,10 +793,17 @@ internal sealed class ZeroFrameMonitorWidget : Form
             y = DrawAudioModule(g, pad, y + 6, innerW);
         }
 
-        // ─── MODULE 4: SESSION & STORAGE STRIP ─────────────────────────────
+        // ─── MODULE 4: SESSION & STORAGE STRIP (or compact clips-count strip) ───
         if (_prefs.ShowSessionStrip)
         {
             y = DrawSessionModule(g, pad, y + 6, innerW);
+        }
+        else
+        {
+            string tag = string.Equals(_prefs.TelemetryMode, "live_metrics", StringComparison.OrdinalIgnoreCase)
+                ? "LIVE METRICS"
+                : "STORE ON";
+            y = DrawClipsStatusStrip(g, pad, y + 6, innerW, modeTag: tag);
         }
 
         // ─── MODULE 5: QUICK ACTION BAR ────────────────────────────────────
@@ -800,6 +811,29 @@ internal sealed class ZeroFrameMonitorWidget : Form
         {
             DrawQuickActionsModule(g, pad, y + 6, innerW);
         }
+    }
+
+    private int DrawClipsStatusStrip(Graphics g, int x, int y, int w, string modeTag)
+    {
+        var box = new Rectangle(x, y, w, 34);
+        DrawCard(g, box);
+
+        string clipSummary = $"{_snap.SessionClips} session  ·  {_snap.TotalClips} total clips";
+        using var txt = new SolidBrush(ColText);
+        using var mut = new SolidBrush(ColMuted);
+        g.DrawString(clipSummary, _fBold, txt, x + 10, y + 9);
+
+        var tagSize = g.MeasureString(modeTag, _fSmall);
+        int tagW = (int)Math.Ceiling(tagSize.Width) + 12;
+        var tagRect = new Rectangle(x + w - tagW - 8, y + 7, tagW, 20);
+        using var tagBg = new SolidBrush(Color.FromArgb(28, 30, 36));
+        using var tagPen = new Pen(ColBorder, 1f);
+        using var tagPath = CreateRoundedRect(tagRect, 5);
+        g.FillPath(tagBg, tagPath);
+        g.DrawPath(tagPen, tagPath);
+        g.DrawString(modeTag, _fSmall, mut, tagRect.X + 6, tagRect.Y + 3);
+
+        return y + 36;
     }
 
     private int DrawHeader(Graphics g, int x, int y, int w)
@@ -884,7 +918,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
     private void DrawCompactStrip(Graphics g, int x, int y, int w)
     {
-        var box = new Rectangle(x, y, w, 52);
+        var box = new Rectangle(x, y, w, 56);
         DrawCard(g, box);
 
         bool usingCachedRtss =
@@ -897,15 +931,14 @@ internal sealed class ZeroFrameMonitorWidget : Form
         double curFps = activeRtss?.Fps ?? _snap.ObsFps;
         double curFt = activeRtss?.FrameTimeMs ?? _snap.ObsFrameTimeMs;
         string fpsText = curFps > 0.1 ? $"{curFps:F0}" : "--";
-        string srcText = _snap.Rtss != null ? $"RTSS · {_snap.Rtss.AppName}" : "OBS Capture";
 
         using var txt = new SolidBrush(ColText);
         using var mut = new SolidBrush(ColMuted);
-        g.DrawString(fpsText, _fHero, txt, x + 10, y + 6);
-        g.DrawString("FPS", _fSmall, mut, x + 78, y + 14);
-        g.DrawString($"{curFt:F1} ms · {srcText}", _fSmall, mut, x + 78, y + 28);
+        g.DrawString(fpsText, _fHero, txt, x + 10, y + 8);
+        g.DrawString("FPS", _fSmall, mut, x + 78, y + 10);
+        g.DrawString($"{curFt:F1} ms  ·  {_snap.SessionClips}s / {_snap.TotalClips} clips", _fSmall, mut, x + 78, y + 28);
 
-        var sparkRect = new Rectangle(x + w - 118, y + 8, 108, 36);
+        var sparkRect = new Rectangle(x + w - 102, y + 10, 92, 36);
         DrawSparkline(g, sparkRect);
     }
 

@@ -24,6 +24,16 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.5.6] — 2026-12-14
+
+**Git tag:** `zeroframe-v6.5.6` · **Matching controller/studio release:** `zeroframe` `v6.5.6`
+
+### Fixed
+- **In-Game Recording Status & Clips Count in All 3 Telemetry Modes (`MonitorWidget.cs`):** `Zero Impact` now shows a lightweight 90px recording-status + clips-count strip during gameplay (0 RTSS / 0 PerfLogger); Compact and modular views always retain clips count alongside recording status.
+- **Windows 11 Taskbar Icon (`ZeroFrame.ico`, `Program.cs`):** Rebuilt `ZeroFrame.ico` with uncompressed 32-bit DIB frames (`16/24/32/48/64px`) + `256px` PNG and explicitly pushed `WM_SETICON` (`ICON_SMALL` + `ICON_BIG`) on `ZeroFrameStudioForm.HandleCreated` + refreshed shell icon cache.
+
+---
+
 ## [ZeroFrameDesktop 6.5.5] — 2026-12-14
 
 **Git tag:** `zeroframe-v6.5.5` · **Matching controller/studio release:** `zeroframe` `v6.5.5`
