@@ -1,0 +1,12 @@
+# .NET build outputs
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
