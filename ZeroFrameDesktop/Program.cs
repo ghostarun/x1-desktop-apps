@@ -218,13 +218,19 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             visible => _widgetItem.Checked = visible
         );
 
-        if (_monitorWidget.PrefVisible || forceShowWidget)
+        // Ensure handle exists on the UI thread so auto-show on game launch works seamlessly even when hidden at startup
+        _ = _monitorWidget.Handle;
+        if (forceShowWidget)
         {
-            _monitorWidget.ShowWidget();
+            _monitorWidget.ShowWidget(forceOverrideInGame: true);
+        }
+        else if (_monitorWidget.ShouldBeVisibleNow(gameRunning: false))
+        {
+            _monitorWidget.SyncVisibilityForGameState(gameRunning: false);
         }
         else
         {
-            _widgetItem.Checked = false;
+            _widgetItem.Checked = _monitorWidget.PrefVisible;
         }
 
         if (!startInTray)
@@ -398,7 +404,8 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             _studioForm = new ZeroFrameStudioForm(
                 BaseUrl,
                 Path.Combine(_appDataDir, "WebView2"),
-                _appIcon
+                _appIcon,
+                () => _monitorWidget.ReloadPreferencesFromDisk()
             );
             _studioForm.FormClosed += (_, _) =>
             {
@@ -662,11 +669,13 @@ internal sealed class ZeroFrameStudioForm : Form
     private readonly WebView2 _webView;
     private readonly string _url;
     private readonly string _userDataFolder;
+    private readonly Action? _onWidgetPrefsUpdated;
 
-    public ZeroFrameStudioForm(string url, string userDataFolder, Icon icon)
+    public ZeroFrameStudioForm(string url, string userDataFolder, Icon icon, Action? onWidgetPrefsUpdated = null)
     {
         _url = url;
         _userDataFolder = userDataFolder;
+        _onWidgetPrefsUpdated = onWidgetPrefsUpdated;
 
         Text = "ZeroFrame";
         Icon = icon;
@@ -716,6 +725,10 @@ internal sealed class ZeroFrameStudioForm : Form
             if (type == "minimizeToTray")
             {
                 BeginInvoke(Close);
+            }
+            else if (type == "widgetPrefsUpdated")
+            {
+                _onWidgetPrefsUpdated?.Invoke();
             }
             else if (type == "copyFileToClipboard" && root.TryGetProperty("path", out var p1) && p1.GetString() is { Length: > 0 } filePath)
             {

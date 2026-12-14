@@ -12,6 +12,31 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [X1AppHost 1.0.0] — 2026-12-14
+
+**Git tag:** `x1-apphost-v1.0.0`
+
+### Added
+- **`X1AppHost/` (`.NET 11.0-windows`, WebView2):** Generic single-instance native Windows desktop host powering standalone `.exe` launchers for Control Center, DentoBot Glass-Box, T-Floor, Stream Kit, Chennai Cycling, Hammond's Arena, and Merit.gg India under `release/<App>/`.
+- **Smart Backend Lifecycle:** Probes `127.0.0.1:<port>` first (reuses already-running servers without killing them on exit), or spawns the app's local Node/Vite server silently (`CreateNoWindow = true`) bound to a Win32 `JobObject` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for guaranteed clean shutdown.
+- **Native UX:** Immersive dark title bar, custom `.ico` window/taskbar icon, single-instance Named Pipe window focus, `--check` headless config validator, `Ctrl+Shift+O` open-in-browser shortcut, and automatic localhost mic/camera permissions for T-Floor.
+- **Desktop Suite Installer (`release/install-desktop-suite.ps1`):** Generates per-app `.exe`, `app-config.json`, custom 64×64 `.ico` artwork, and installs all 9 shortcuts into `Desktop\X1 Apps\`.
+
+---
+
+## [ZeroFrameDesktop 6.5.5] — 2026-12-14
+
+**Git tag:** `zeroframe-v6.5.5` · **Matching controller/studio release:** `zeroframe` `v6.5.5`
+
+### Added
+- **In-Game-Only Widget & 3-Tier Telemetry Impact Modes (`MonitorWidget.cs`, `TelemetryService.cs`, `PerfLogger.cs`, `Program.cs`):**
+  - Added `OnlyShowInGame` (default `true`) and `TelemetryMode` (`zero_impact`, `live_metrics`, `monitor_and_store`) to `WidgetPreferences`.
+  - Widget now stays hidden on desktop at startup/idle and auto-shows only when a game launches (and auto-hides on game exit).
+  - `ZeroFramePerfLogger.SetEnabled(bool)` pauses all RTSS/CPU/disk work in `zero_impact` and `live_metrics` modes; `TelemetryService` skips RTSS entirely and slows polling to 8s in `zero_impact`.
+  - Added live reload from `widget-prefs.json` + WebView2 `widgetPrefsUpdated` bridge so Studio Capture tab controls apply in <50ms, plus `Only Show While Game Is Active` and `Telemetry & Impact Mode` in the widget right-click menu.
+
+---
+
 ## [ZeroFrameDesktop 6.5.4] — 2026-12-14
 
 **Git tag:** `zeroframe-v6.5.4` · **Matching controller/studio release:** `zeroframe` `v6.5.4`

@@ -6,6 +6,7 @@ This directory indexes releases for `desktop-apps` (`ZeroFrameDesktop` and `LogP
 
 | App & Version | Date | Scope | Git Tag | Detailed Patch Log |
 | :--- | :---: | :--- | :--- | :--- |
+| **X1AppHost v1.0.0** | 2026-12-14 | Generic Native WebView2 Launcher Host for All 7 Web Apps + Desktop `X1 Apps` Suite Installer | `x1-apphost-v1.0.0` | `desktop-apps/CHANGELOG.md` |
 | **ZeroFrameDesktop v6.4.0** | 2026-12-14 | Vanguard-Safe GameBoost (`vgtray`/`vgc`, `RiotClient*` skip in Valorant), OneDrive OW2 Config Audit & SemVer Assembly Metadata | `zeroframe-v6.4.0` | [`zeroframe/docs/patches/v6.4.0-valorant-parity-and-studio-v6.md`](../../../zeroframe/docs/patches/v6.4.0-valorant-parity-and-studio-v6.md) |
 | **ZeroFrameDesktop v6.3.0** | 2026-12-14 | Decoupled `TelemetryService` + `SharedRtssReader`, Journaled `GameBoostService`, Buffered `PerfLogger`, Deadlock-Safe `MicHypeMonitor` | included in `zeroframe-v6.4.0` | [`zeroframe/docs/patches/v6.3.0-max-fps-backend.md`](../../../zeroframe/docs/patches/v6.3.0-max-fps-backend.md) |
 | **ZeroFrameDesktop v6.2.0** | 2026-12-14 | Opaque `DISPLAY2` Widget, `PerfLogger`, Focus-Steal Autopsy & `MicHypeMonitor` Baseline | `zeroframe-v6.2.0` | Baseline commit (`13aba3b`) |

@@ -11,6 +11,8 @@ namespace ZeroFrameDesktop;
 internal sealed class WidgetPreferences
 {
     public bool Visible { get; set; } = true;
+    public bool OnlyShowInGame { get; set; } = true;
+    public string TelemetryMode { get; set; } = "monitor_and_store"; // "zero_impact" | "live_metrics" | "monitor_and_store"
     public bool AlwaysOnTop { get; set; } = true;
     public bool CompactMode { get; set; } = false;
     public double Opacity { get; set; } = 1.0;
@@ -137,7 +139,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
     private readonly List<FpsSample> _history = new(HistoryCapacity);
     private readonly List<(Rectangle Rect, string ActionId)> _hitboxes = new();
-    private readonly WidgetPreferences _prefs;
+    private WidgetPreferences _prefs;
 
     private WidgetTelemetrySnapshot _snap = new();
     private RtssReading? _lastRtss;
@@ -180,6 +182,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
         _onVisibilityChanged = onVisibilityChanged;
 
         _prefs = WidgetPreferences.Load(_prefsPath);
+        _prefsLastWriteUtc = File.Exists(_prefsPath) ? File.GetLastWriteTimeUtc(_prefsPath) : DateTime.MinValue;
+        _telemetry.SetTelemetryMode(_prefs.TelemetryMode);
 
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -234,24 +238,80 @@ internal sealed class ZeroFrameMonitorWidget : Form
     }
 
     public bool PrefVisible => _prefs.Visible;
+    public bool OnlyShowInGame => _prefs.OnlyShowInGame;
+    public string TelemetryMode => _prefs.TelemetryMode;
+    private DateTime _prefsLastWriteUtc = DateTime.MinValue;
+    private bool _lastKnownGameRunning;
 
-    public void ShowWidget()
+    public bool ShouldBeVisibleNow(bool gameRunning) =>
+        _prefs.Visible &&
+        !string.Equals(_prefs.TelemetryMode, "zero_impact", StringComparison.OrdinalIgnoreCase) &&
+        (!_prefs.OnlyShowInGame || gameRunning);
+
+    public void SyncVisibilityForGameState(bool gameRunning)
+    {
+        _lastKnownGameRunning = gameRunning;
+        bool want = ShouldBeVisibleNow(gameRunning);
+        if (want && !Visible)
+        {
+            EnsureOnValidScreen();
+            Show();
+            TopMost = _prefs.AlwaysOnTop;
+            Invalidate();
+        }
+        else if (!want && Visible)
+        {
+            Hide();
+        }
+    }
+
+    public void ReloadPreferencesFromDisk()
+    {
+        if (IsDisposed) return;
+        try
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(ReloadPreferencesFromDisk);
+                return;
+            }
+            var loaded = WidgetPreferences.Load(_prefsPath);
+            _prefsLastWriteUtc = File.Exists(_prefsPath) ? File.GetLastWriteTimeUtc(_prefsPath) : DateTime.MinValue;
+            _prefs = loaded;
+            _telemetry.SetTelemetryMode(_prefs.TelemetryMode);
+            TopMost = _prefs.AlwaysOnTop;
+            Opacity = Math.Clamp(_prefs.Opacity, 0.5, 1.0);
+            RefreshLayoutHeight();
+            SyncVisibilityForGameState(_lastKnownGameRunning);
+        }
+        catch
+        {
+            // non-fatal
+        }
+    }
+
+    public void ShowWidget(bool forceOverrideInGame = false)
     {
         _prefs.Visible = true;
-        _prefs.Save(_prefsPath);
-        EnsureOnValidScreen();
-        if (!Visible)
+        if (forceOverrideInGame)
         {
-            Show();
+            _prefs.OnlyShowInGame = false;
         }
-        TopMost = _prefs.AlwaysOnTop;
-        Invalidate();
+        if (string.Equals(_prefs.TelemetryMode, "zero_impact", StringComparison.OrdinalIgnoreCase))
+        {
+            _prefs.TelemetryMode = "live_metrics";
+            _telemetry.SetTelemetryMode(_prefs.TelemetryMode);
+        }
+        _prefs.Save(_prefsPath);
+        _prefsLastWriteUtc = File.Exists(_prefsPath) ? File.GetLastWriteTimeUtc(_prefsPath) : DateTime.UtcNow;
+        SyncVisibilityForGameState(_lastKnownGameRunning || !_prefs.OnlyShowInGame);
     }
 
     public void HideWidget()
     {
         _prefs.Visible = false;
         _prefs.Save(_prefsPath);
+        _prefsLastWriteUtc = File.Exists(_prefsPath) ? File.GetLastWriteTimeUtc(_prefsPath) : DateTime.UtcNow;
         if (Visible)
         {
             Hide();
@@ -369,6 +429,37 @@ internal sealed class ZeroFrameMonitorWidget : Form
         AddToggle(menu, "Module: Quick Action Bar", _prefs.ShowQuickActions, v => _prefs.ShowQuickActions = v);
 
         menu.Items.Add(new ToolStripSeparator());
+        AddToggle(menu, "Only Show While Game Is Active", _prefs.OnlyShowInGame, v =>
+        {
+            _prefs.OnlyShowInGame = v;
+            SyncVisibilityForGameState(_lastKnownGameRunning);
+        });
+
+        var modeMenu = new ToolStripMenuItem("Telemetry & Impact Mode");
+        foreach (var (mId, mLabel) in new[]
+        {
+            ("zero_impact", "Zero Impact (Widget Off · No Logging)"),
+            ("live_metrics", "Live Metrics Only (No Disk Storage)"),
+            ("monitor_and_store", "Monitor & Store (Post-Game Analysis)")
+        })
+        {
+            var mi = new ToolStripMenuItem(mLabel)
+            {
+                Checked = string.Equals(_prefs.TelemetryMode, mId, StringComparison.OrdinalIgnoreCase)
+            };
+            mi.Click += (_, _) =>
+            {
+                _prefs.TelemetryMode = mId;
+                _prefs.Save(_prefsPath);
+                _prefsLastWriteUtc = File.Exists(_prefsPath) ? File.GetLastWriteTimeUtc(_prefsPath) : DateTime.UtcNow;
+                _telemetry.SetTelemetryMode(mId);
+                ContextMenuStrip = BuildContextMenu();
+                SyncVisibilityForGameState(_lastKnownGameRunning);
+            };
+            modeMenu.DropDownItems.Add(mi);
+        }
+        menu.Items.Add(modeMenu);
+
         AddToggle(menu, "Compact Mode", _prefs.CompactMode, v => _prefs.CompactMode = v);
         AddToggle(menu, "Always on Top", _prefs.AlwaysOnTop, v =>
         {
@@ -432,10 +523,44 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
     private void OnTelemetrySnapshotUpdated(WidgetTelemetrySnapshot next, bool rtssRunning)
     {
-        if (IsDisposed || !IsHandleCreated || !Visible) return;
+        if (IsDisposed) return;
+
+        // Detect edits made from Studio Capture tab to widget-prefs.json
+        bool prefsChanged = false;
         try
         {
-            BeginInvoke(() => ApplySnapshotOnUi(next, rtssRunning, syncFullHistory: false));
+            if (File.Exists(_prefsPath))
+            {
+                var mtime = File.GetLastWriteTimeUtc(_prefsPath);
+                if (mtime > _prefsLastWriteUtc) prefsChanged = true;
+            }
+        }
+        catch { }
+
+        bool gameRunning = next.Rtss != null || !string.IsNullOrEmpty(next.ActiveProcess);
+        bool wantVisible = ShouldBeVisibleNow(gameRunning);
+
+        // If hidden, no prefs changed, and still shouldn't show: do 0 UI work!
+        if (!Visible && !wantVisible && !prefsChanged)
+        {
+            _lastKnownGameRunning = gameRunning;
+            return;
+        }
+
+        try
+        {
+            if (IsHandleCreated)
+            {
+                BeginInvoke(() =>
+                {
+                    if (prefsChanged) ReloadPreferencesFromDisk();
+                    SyncVisibilityForGameState(gameRunning);
+                    if (Visible)
+                    {
+                        ApplySnapshotOnUi(next, rtssRunning, syncFullHistory: false);
+                    }
+                });
+            }
         }
         catch
         {

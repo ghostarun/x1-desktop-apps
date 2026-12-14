@@ -223,11 +223,26 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     private readonly List<FpsSample> _history = new(HistoryCapacity);
 
     private WidgetTelemetrySnapshot _latest = new();
+    private volatile string _telemetryMode = "monitor_and_store";
     private DateTime? _recStartedUtc;
     private bool _wasRecording;
     private bool _disposed;
 
     public event Action<WidgetTelemetrySnapshot, bool>? SnapshotUpdated;
+
+    public string TelemetryMode => _telemetryMode;
+
+    public void SetTelemetryMode(string? mode)
+    {
+        string normalized = mode switch
+        {
+            "zero_impact" => "zero_impact",
+            "live_metrics" => "live_metrics",
+            _ => "monitor_and_store"
+        };
+        _telemetryMode = normalized;
+        _perfLogger.SetEnabled(normalized == "monitor_and_store");
+    }
 
     public ZeroFrameTelemetryService(
         string baseUrl,
@@ -277,8 +292,8 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                 // Never crash telemetry loop
             }
 
-            // 5000ms cadence during active gameplay (zero RPC storm), 2000ms while idle
-            int delayMs = gameRunning ? 5000 : 2000;
+            // Zero Impact: 8s minimal check (GameBoost only). Otherwise 5s in-game, 2s idle.
+            int delayMs = _telemetryMode == "zero_impact" ? 8000 : (gameRunning ? 5000 : 2000);
             try
             {
                 await Task.Delay(delayMs, _cts.Token);
@@ -292,8 +307,12 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
 
     public async Task<bool> PollOnceAsync(CancellationToken ct = default)
     {
-        var rtss = _rtssReader.TryReadActiveGame();
-        bool rtssRunning = rtss != null || _rtssReader.IsConnected;
+        string mode = _telemetryMode;
+        bool readRtss = mode != "zero_impact";
+        bool storeMetrics = mode == "monitor_and_store";
+
+        var rtss = readRtss ? _rtssReader.TryReadActiveGame() : null;
+        bool rtssRunning = readRtss && (rtss != null || _rtssReader.IsConnected);
         var next = new WidgetTelemetrySnapshot { Rtss = rtss };
 
         try
@@ -411,7 +430,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             }
             _wasRecording = next.RecordingActive;
 
-            if (sampleFps > 0.1)
+            if (readRtss && sampleFps > 0.1)
             {
                 _history.Add(new FpsSample
                 {
@@ -428,19 +447,21 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             _latest = next;
         }
 
-        if (completedHistory != null)
+        if (storeMetrics && completedHistory != null)
         {
             PersistCompletedFpsSession(next, completedHistory, completedDurSec);
         }
 
-        // Always feed PerfLogger & GameBoostService regardless of widget visibility!
-        _perfLogger.UpdateExternalState(
-            next.ObsConnected,
-            next.RecordingActive,
-            next.ObsFps,
-            next.RenderLagPct,
-            next.ActiveProcess
-        );
+        if (storeMetrics)
+        {
+            _perfLogger.UpdateExternalState(
+                next.ObsConnected,
+                next.RecordingActive,
+                next.ObsFps,
+                next.RenderLagPct,
+                next.ActiveProcess
+            );
+        }
 
         bool gameRunning = next.Rtss != null || !string.IsNullOrEmpty(next.ActiveProcess);
         _gameBoost.OnGameStateChanged(gameRunning, next.ActiveProcess, _getControllerPid());

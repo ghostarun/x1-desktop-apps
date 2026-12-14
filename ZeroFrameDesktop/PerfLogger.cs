@@ -109,6 +109,7 @@ internal sealed class ZeroFramePerfLogger : IDisposable
     private DateTime _lastDropLoggedUtc = DateTime.MinValue;
     private DateTime _lastFlushUtc = DateTime.UtcNow;
     private DateTime _lastSummaryWriteUtc = DateTime.MinValue;
+    private volatile bool _enabled = true;
     private bool _disposed;
 
     public ZeroFramePerfLogger(string appDataDir, SharedRtssReader rtssReader)
@@ -129,6 +130,18 @@ internal sealed class ZeroFramePerfLogger : IDisposable
     }
 
     public string LogDirectory => _logDir;
+
+    public bool Enabled => _enabled;
+
+    public void SetEnabled(bool enabled)
+    {
+        if (_enabled == enabled) return;
+        _enabled = enabled;
+        if (!enabled)
+        {
+            FlushBufferSync();
+        }
+    }
 
     public (int Samples, int Drops, double SysCpuPct, bool LoggingActive) GetCompactStats()
     {
@@ -154,6 +167,11 @@ internal sealed class ZeroFramePerfLogger : IDisposable
     {
         while (!_cts.IsCancellationRequested)
         {
+            if (!_enabled)
+            {
+                if (_cts.Token.WaitHandle.WaitOne(2500)) break;
+                continue;
+            }
             try
             {
                 TickOnce();
