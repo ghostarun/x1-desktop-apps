@@ -55,116 +55,6 @@ internal sealed class WidgetPreferences
 
 internal sealed record RtssReading(string AppName, double Fps, double FrameTimeMs);
 
-/// <summary>
-/// Zero-hook, zero-subprocess reader for RivaTuner Statistics Server (RTSSSharedMemoryV2).
-/// Reads live game FPS directly from shared memory when RTSS/MSI Afterburner is active (~0.002 ms).
-/// </summary>
-internal static class RtssFpsReader
-{
-    private const uint RtssSignature = 0x52545353; // 'RTSS'
-    private const int OffsetAppEntryProcessId = 0;
-    private const int OffsetAppEntryName = 4;
-    private const int AppEntryNameLen = 260;
-    private const int OffsetAppEntryTime0 = 268;
-    private const int OffsetAppEntryTime1 = 272;
-    private const int OffsetAppEntryFrames = 276;
-    private const int OffsetAppEntryFrameTime = 280;
-
-    private static readonly string[] PreferredGames =
-    {
-        "overwatch.exe",
-        "valorant-win64-shipping.exe",
-        "marvel-win64-shipping.exe",
-        "cs2.exe",
-        "r5apex.exe"
-    };
-
-    public static RtssReading? TryReadActiveGame()
-    {
-        try
-        {
-            using var mmf = MemoryMappedFile.OpenExisting("RTSSSharedMemoryV2", MemoryMappedFileRights.Read);
-            using var accessor = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
-
-            uint signature = accessor.ReadUInt32(0);
-            if (signature != RtssSignature) return null;
-
-            uint version = accessor.ReadUInt32(4);
-            if (version < 0x00020000) return null;
-
-            uint appEntrySize = accessor.ReadUInt32(8);
-            uint appArrOffset = accessor.ReadUInt32(12);
-            uint appArrSize = accessor.ReadUInt32(16);
-
-            if (appEntrySize < 284 || appArrSize == 0 || appArrSize > 512) return null;
-
-            long capacity = accessor.Capacity;
-            uint nowTick = unchecked((uint)Environment.TickCount);
-            byte[] nameBuf = new byte[AppEntryNameLen];
-
-            RtssReading? bestPreferred = null;
-            RtssReading? bestAny = null;
-
-            for (uint i = 0; i < appArrSize; i++)
-            {
-                long entryOffset = appArrOffset + (long)i * appEntrySize;
-                if (entryOffset + 284 > capacity) break;
-
-                uint pid = accessor.ReadUInt32(entryOffset + OffsetAppEntryProcessId);
-                if (pid == 0) continue;
-
-                uint time0 = accessor.ReadUInt32(entryOffset + OffsetAppEntryTime0);
-                uint time1 = accessor.ReadUInt32(entryOffset + OffsetAppEntryTime1);
-                uint frames = accessor.ReadUInt32(entryOffset + OffsetAppEntryFrames);
-                uint frameTimeUs = accessor.ReadUInt32(entryOffset + OffsetAppEntryFrameTime);
-
-                if (frames == 0 || time1 <= time0) continue;
-
-                // Ignore stale entries older than 3 seconds
-                uint ageMs = unchecked(nowTick - time1);
-                if (ageMs > 3000 && ageMs < 0xF0000000) continue;
-
-                double spanMs = time1 - time0;
-                if (spanMs < 1.0 || spanMs > 60000.0) continue;
-
-                double fps = (frames * 1000.0) / spanMs;
-                if (fps < 1.0 || fps > 2000.0) continue;
-
-                double ftMs = frameTimeUs > 0 && frameTimeUs < 1_000_000
-                    ? frameTimeUs / 1000.0
-                    : 1000.0 / fps;
-
-                accessor.ReadArray(entryOffset + OffsetAppEntryName, nameBuf, 0, AppEntryNameLen);
-                int nul = Array.IndexOf(nameBuf, (byte)0);
-                string rawPath = Encoding.ASCII.GetString(nameBuf, 0, nul >= 0 ? nul : AppEntryNameLen).Trim();
-                string exeName = string.IsNullOrEmpty(rawPath) ? $"PID {pid}" : Path.GetFileName(rawPath);
-                string lower = exeName.ToLowerInvariant();
-
-                // Skip OBS/ZeroFrame/browsers if a real game is present
-                if (lower.Contains("obs64") || lower.Contains("zeroframe") || lower.Contains("msedge") || lower.Contains("chrome"))
-                    continue;
-
-                var reading = new RtssReading(exeName, fps, ftMs);
-                if (PreferredGames.Any(p => lower == p))
-                {
-                    bestPreferred = reading;
-                    break;
-                }
-                if (bestAny == null || reading.Fps > bestAny.Fps)
-                {
-                    bestAny = reading;
-                }
-            }
-
-            return bestPreferred ?? bestAny;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-}
-
 internal readonly struct FpsSample
 {
     public double Fps { get; init; }
@@ -235,8 +125,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
     private static readonly Color ColBlueSoft = Color.FromArgb(46, 255, 146, 97);
     private static readonly Color ColAmber = Color.FromArgb(255, 242, 212, 138);
 
-    private readonly string _baseUrl;
     private readonly string _prefsPath;
+    private readonly ZeroFrameTelemetryService _telemetry;
     private readonly ZeroFramePerfLogger _perfLogger;
     private readonly Func<bool> _isMicHypeEnabled;
     private readonly Action _onOpenStudio;
@@ -245,8 +135,6 @@ internal sealed class ZeroFrameMonitorWidget : Form
     private readonly Action _onDropBookmark;
     private readonly Action<bool> _onVisibilityChanged;
 
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromMilliseconds(900) };
-    private readonly System.Windows.Forms.Timer _pollTimer;
     private readonly List<FpsSample> _history = new(HistoryCapacity);
     private readonly List<(Rectangle Rect, string ActionId)> _hitboxes = new();
     private readonly WidgetPreferences _prefs;
@@ -257,8 +145,6 @@ internal sealed class ZeroFrameMonitorWidget : Form
     private DateTime? _recStartedUtc;
     private DateTime? _stateStartedUtc;
     private string _lastTrackedMatchState = "";
-    private bool _wasRecording;
-    private bool _pollInFlight;
     private bool _dragging;
     private Point _dragStartMouse;
     private Point _dragStartForm;
@@ -273,8 +159,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
     private readonly Font _fMono = new("Consolas", 8.0f);
 
     public ZeroFrameMonitorWidget(
-        string baseUrl,
         string prefsPath,
+        ZeroFrameTelemetryService telemetry,
         ZeroFramePerfLogger perfLogger,
         Func<bool> isMicHypeEnabled,
         Action onOpenStudio,
@@ -283,8 +169,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
         Action onDropBookmark,
         Action<bool> onVisibilityChanged)
     {
-        _baseUrl = baseUrl;
         _prefsPath = prefsPath;
+        _telemetry = telemetry;
         _perfLogger = perfLogger;
         _isMicHypeEnabled = isMicHypeEnabled;
         _onOpenStudio = onOpenStudio;
@@ -310,9 +196,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
         ApplyInitialPlacement();
 
-        // 1500ms cadence (slows to 2000ms during live gameplay) keeps DWM repaint overhead at ~0.0%
-        _pollTimer = new System.Windows.Forms.Timer { Interval = 1500 };
-        _pollTimer.Tick += async (_, _) => await PollOnceAsync();
+        // Subscribe to persistent background TelemetryService (widget does 0 HTTP / 0 RTSS work when hidden!)
+        _telemetry.SnapshotUpdated += OnTelemetrySnapshotUpdated;
 
         MouseDown += OnWidgetMouseDown;
         MouseMove += OnWidgetMouseMove;
@@ -330,12 +215,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
         {
             if (Visible)
             {
-                _pollTimer.Start();
-                _ = PollOnceAsync();
-            }
-            else
-            {
-                _pollTimer.Stop();
+                ApplySnapshotOnUi(_telemetry.LatestSnapshot, _rtssRunning, syncFullHistory: true);
             }
             _onVisibilityChanged(Visible);
         };
@@ -520,6 +400,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
         }
         menu.Items.Add("Reset FPS Graph History", null, (_, _) =>
         {
+            _telemetry.ClearHistory();
             _history.Clear();
             Invalidate();
         });
@@ -549,128 +430,51 @@ internal sealed class ZeroFrameMonitorWidget : Form
         menu.Items.Add(item);
     }
 
-    private async Task PollOnceAsync()
+    private void OnTelemetrySnapshotUpdated(WidgetTelemetrySnapshot next, bool rtssRunning)
     {
-        if (_pollInFlight || IsDisposed) return;
-        _pollInFlight = true;
+        if (IsDisposed || !IsHandleCreated || !Visible) return;
         try
         {
-            var rtss = RtssFpsReader.TryReadActiveGame();
-            _rtssRunning = rtss != null || (_rtssInstalled && Process.GetProcessesByName("RTSS").Length > 0);
-            var next = new WidgetTelemetrySnapshot { Rtss = rtss };
+            BeginInvoke(() => ApplySnapshotOnUi(next, rtssRunning, syncFullHistory: false));
+        }
+        catch
+        {
+            // Ignore shutdown race
+        }
+    }
 
-            try
-            {
-                string json = await _http.GetStringAsync($"{_baseUrl}/api/status");
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-                next.ControllerOnline = true;
+    private void ApplySnapshotOnUi(WidgetTelemetrySnapshot next, bool rtssRunning, bool syncFullHistory)
+    {
+        if (IsDisposed) return;
 
-                if (root.TryGetProperty("backend", out var b))
-                {
-                    next.ObsConnected = GetBool(b, "connected");
-                    next.RecordingActive = GetBool(b, "recordingActive");
-                    next.ReplayBufferActive = GetBool(b, "replayBufferActive");
-                    next.Mode = GetStr(b, "mode", "full_match");
-                    next.Game = GetStr(b, "game", "overwatch2");
-                }
+        _rtssRunning = rtssRunning;
+        _snap = next;
 
-                if (root.TryGetProperty("gameWatcher", out var gw))
-                {
-                    next.ActiveProcess = GetNullableStr(gw, "activeProcess");
-                }
+        if (next.RecordingActive)
+        {
+            _recStartedUtc ??= DateTime.UtcNow;
+        }
+        else
+        {
+            _recStartedUtc = null;
+        }
 
-                if (root.TryGetProperty("matchDetector", out var md))
-                {
-                    next.MatchDetectorEnabled = GetBool(md, "enabled", true);
-                    next.MatchState = GetStr(md, "state", "idle");
-                }
+        string stateKey = string.IsNullOrWhiteSpace(next.ActiveProcess) ? "no_game" : next.MatchState;
+        if (stateKey != _lastTrackedMatchState)
+        {
+            _lastTrackedMatchState = stateKey;
+            _stateStartedUtc = DateTime.UtcNow;
+        }
 
-                if (root.TryGetProperty("obsStats", out var os) && os.ValueKind == JsonValueKind.Object)
-                {
-                    next.ObsFps = GetDouble(os, "activeFps");
-                    next.ObsFrameTimeMs = GetDouble(os, "averageFrameTimeMs");
-                    double rSkip = GetDouble(os, "renderSkippedFrames");
-                    double rTot = GetDouble(os, "renderTotalFrames");
-                    double oSkip = GetDouble(os, "outputSkippedFrames");
-                    double oTot = GetDouble(os, "outputTotalFrames");
-                    next.RenderLagPct = rTot > 0 ? (rSkip * 100.0) / rTot : 0;
-                    next.EncodeLagPct = oTot > 0 ? (oSkip * 100.0) / oTot : 0;
-                }
-
-                if (root.TryGetProperty("storage", out var st))
-                {
-                    next.UsedGb = GetDouble(st, "usedGb");
-                    next.MaxStorageGb = Math.Max(1, GetDouble(st, "maxStorageGb", 40));
-                }
-
-                if (root.TryGetProperty("sessionSummary", out var ss) && ss.ValueKind == JsonValueKind.Object)
-                {
-                    next.TotalClips = (int)GetDouble(ss, "totalClips");
-                    next.SessionClips = (int)GetDouble(ss, "sessionClips");
-                    next.LatestClipTitle = GetNullableStr(ss, "latestClipTitle");
-                    if (ss.TryGetProperty("latestClipMb", out var mbEl) && mbEl.ValueKind == JsonValueKind.Number)
-                    {
-                        next.LatestClipMb = mbEl.GetDouble();
-                    }
-                }
-
-                if (root.TryGetProperty("hype", out var hy) && hy.ValueKind == JsonValueKind.Object)
-                {
-                    next.LastVocalKind = GetNullableStr(hy, "lastKind");
-                    next.LastVocalLabel = GetNullableStr(hy, "lastLabel");
-                    string? tsStr = GetNullableStr(hy, "lastTriggeredAt");
-                    if (!string.IsNullOrWhiteSpace(tsStr) && DateTime.TryParse(tsStr, out var dt))
-                    {
-                        next.LastVocalAtUtc = dt.ToUniversalTime();
-                    }
-                }
-
-                if (root.TryGetProperty("audioHealth", out var ah) &&
-                    ah.TryGetProperty("tracks", out var tracksEl) &&
-                    tracksEl.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var tr in tracksEl.EnumerateArray())
-                    {
-                        string name = GetStr(tr, "name", "");
-                        if (name.Contains("Combined", StringComparison.OrdinalIgnoreCase)) continue;
-                        next.AudioTracks.Add(new AudioTrackLevel
-                        {
-                            Name = ShortTrackName(name),
-                            PeakDb = GetDouble(tr, "peakDb", -100)
-                        });
-                    }
-                }
-            }
-            catch
-            {
-                next.ControllerOnline = false;
-            }
-
-            if (next.RecordingActive)
-            {
-                _recStartedUtc ??= DateTime.UtcNow;
-            }
-            else
-            {
-                if (_wasRecording && _recStartedUtc.HasValue)
-                {
-                    double durSec = (DateTime.UtcNow - _recStartedUtc.Value).TotalSeconds;
-                    PersistCompletedFpsSession(next, durSec);
-                }
-                _recStartedUtc = null;
-            }
-            _wasRecording = next.RecordingActive;
-
-            string stateKey = string.IsNullOrWhiteSpace(next.ActiveProcess) ? "no_game" : next.MatchState;
-            if (stateKey != _lastTrackedMatchState)
-            {
-                _lastTrackedMatchState = stateKey;
-                _stateStartedUtc = DateTime.UtcNow;
-            }
-
-            double sampleFps = rtss != null ? rtss.Fps : next.ObsFps;
-            double sampleFt = rtss != null ? rtss.FrameTimeMs : next.ObsFrameTimeMs;
+        if (syncFullHistory)
+        {
+            _history.Clear();
+            _history.AddRange(_telemetry.GetHistoryCopy());
+        }
+        else
+        {
+            double sampleFps = next.Rtss != null ? next.Rtss.Fps : next.ObsFps;
+            double sampleFt = next.Rtss != null ? next.Rtss.FrameTimeMs : next.ObsFrameTimeMs;
             if (sampleFps > 0.1)
             {
                 _history.Add(new FpsSample
@@ -678,92 +482,34 @@ internal sealed class ZeroFrameMonitorWidget : Form
                     Fps = sampleFps,
                     FrameTimeMs = sampleFt,
                     RecordingActive = next.RecordingActive,
-                    FromRtss = rtss != null
+                    FromRtss = next.Rtss != null
                 });
                 if (_history.Count > HistoryCapacity)
                 {
                     _history.RemoveAt(0);
                 }
             }
-
-            _snap = next;
-            if (next.Rtss != null)
-            {
-                _lastRtss = next.Rtss;
-                _lastRtssAtUtc = DateTime.UtcNow;
-            }
-            else if (string.IsNullOrEmpty(next.ActiveProcess))
-            {
-                _lastRtss = null;
-            }
-
-            // Adaptive zero-DWM-tax cadence: 2000ms while a game is active, 1500ms when idle.
-            // Keep TopMost = true on Secondary monitor (DISPLAY2, over T3 Code) since window is solid opaque (Opacity=1.0).
-            bool gameRunning = next.Rtss != null || !string.IsNullOrEmpty(next.ActiveProcess);
-            int targetInterval = gameRunning ? 2000 : 1500;
-            if (_pollTimer.Interval != targetInterval) _pollTimer.Interval = targetInterval;
-            bool onSecondary = Screen.AllScreens.Length > 1 && !Screen.FromControl(this).Primary;
-            bool wantTopMost = _prefs.AlwaysOnTop && (!gameRunning || onSecondary);
-            if (TopMost != wantTopMost) TopMost = wantTopMost;
-
-            _perfLogger.UpdateExternalState(
-                next.ObsConnected,
-                next.RecordingActive,
-                next.ObsFps,
-                next.RenderLagPct,
-                next.ActiveProcess
-            );
-            if (!IsDisposed && Visible)
-            {
-                Invalidate();
-            }
         }
-        finally
+
+        if (next.Rtss != null)
         {
-            _pollInFlight = false;
+            _lastRtss = next.Rtss;
+            _lastRtssAtUtc = DateTime.UtcNow;
         }
-    }
-
-    private void PersistCompletedFpsSession(WidgetTelemetrySnapshot latestSnap, double durationSec)
-    {
-        var onSamples = _history.Where(s => s.RecordingActive && s.Fps > 1).ToList();
-        if (onSamples.Count < 8 || durationSec < 10) return;
-
-        double recOnAvg = onSamples.Average(s => s.Fps);
-        var sortedOn = onSamples.Select(s => s.Fps).OrderBy(v => v).ToArray();
-        double low1 = sortedOn[Math.Max(0, (int)Math.Floor(sortedOn.Length * 0.05))];
-
-        var offSamples = _history.Where(s => !s.RecordingActive && s.Fps > 1).ToList();
-        double? recOffAvg = offSamples.Count >= 4 ? offSamples.Average(s => s.Fps) : null;
-        double? deltaPct = recOffAvg.HasValue && recOffAvg.Value > 1
-            ? ((recOnAvg - recOffAvg.Value) / recOffAvg.Value) * 100.0
-            : null;
-        string source = onSamples.Any(s => s.FromRtss) ? "RTSS" : "OBS";
-
-        _ = Task.Run(async () =>
+        else if (string.IsNullOrEmpty(next.ActiveProcess))
         {
-            try
-            {
-                string body = JsonSerializer.Serialize(new
-                {
-                    game = latestSnap.Game,
-                    source,
-                    recOnAvgFps = Math.Round(recOnAvg, 1),
-                    recOffAvgFps = recOffAvg.HasValue ? Math.Round(recOffAvg.Value, 1) : (double?)null,
-                    low1PctFps = Math.Round(low1, 1),
-                    deltaPct = deltaPct.HasValue ? Math.Round(deltaPct.Value, 2) : (double?)null,
-                    obsRenderLagPct = Math.Round(latestSnap.RenderLagPct, 4),
-                    sampleCount = onSamples.Count,
-                    durationSec = Math.Round(durationSec, 1)
-                });
-                using var content = new StringContent(body, Encoding.UTF8, "application/json");
-                await _http.PostAsync($"{_baseUrl}/api/system/fps-sessions", content);
-            }
-            catch
-            {
-                // Non-fatal telemetry log
-            }
-        });
+            _lastRtss = null;
+        }
+
+        bool gameRunning = next.Rtss != null || !string.IsNullOrEmpty(next.ActiveProcess);
+        bool onSecondary = Screen.AllScreens.Length > 1 && !Screen.FromControl(this).Primary;
+        bool wantTopMost = _prefs.AlwaysOnTop && (!gameRunning || onSecondary);
+        if (TopMost != wantTopMost) TopMost = wantTopMost;
+
+        if (Visible)
+        {
+            Invalidate();
+        }
     }
 
     private void OnWidgetMouseDown(object? sender, MouseEventArgs e)
@@ -1457,9 +1203,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
     {
         if (disposing)
         {
-            _pollTimer.Stop();
-            _pollTimer.Dispose();
-            _http.Dispose();
+            _telemetry.SnapshotUpdated -= OnTelemetrySnapshotUpdated;
             _fBold.Dispose();
             _fHero.Dispose();
             _fSmall.Dispose();

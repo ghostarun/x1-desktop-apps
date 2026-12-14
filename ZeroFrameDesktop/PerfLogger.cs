@@ -5,7 +5,9 @@ using System.Text.Json;
 
 namespace ZeroFrameDesktop;
 
-internal sealed record PerfCulpritInfo(string Name, double CpuPct, double RamMb);
+internal sealed record PerfCulpritInfo(string Name, int Pid, double CpuPct, double RamMb);
+
+internal sealed record PerfRingTick(string Timestamp, double Fps, double FrameTimeMs, double SysCpuPct, bool Foreground);
 
 internal sealed record FocusStealEvent(
     string Timestamp,
@@ -57,15 +59,30 @@ internal sealed class ZeroFramePerfLogger : IDisposable
 {
     private readonly string _logDir;
     private readonly string _summaryPath;
+    private readonly SharedRtssReader _rtssReader;
     private readonly int _cpuCount = Math.Max(1, Environment.ProcessorCount);
     private readonly CancellationTokenSource _cts = new();
     private readonly Thread _workerThread;
     private readonly object _stateLock = new();
 
     private readonly Queue<double> _fpsWindow = new(30);
-    private readonly List<string> _writeBuffer = new(64);
+    private readonly Queue<PerfRingTick> _preDropRing = new(8);
+    private readonly List<string> _writeBuffer = new(128);
     private readonly List<PerfDropEvent> _recentDrops = new(30);
     private readonly List<FocusStealEvent> _recentFocusSteals = new(20);
+
+    // Lightweight rolling per-PID CPU history for known high-impact background executables
+    // (gives pre-drop CPU attribution without full-system enumeration every second!)
+    private static readonly string[] TrackedSuspectNames =
+    {
+        "Discord", "Battle.net", "Agent", "powershell", "pwsh", "audiodg",
+        "SteelSeriesSonar", "wallpaper64", "opera", "nvcontainer", "obs64",
+        "node", "t3", "DesktopPossible", "FanControl"
+    };
+    private readonly Dictionary<int, (string Name, TimeSpan Cpu, double RamMb, long TickMs)> _rollingCpuPrev = new();
+    private List<PerfCulpritInfo> _latestRollingCulprits = new();
+    private int _tickCounter;
+    private bool _wasGameRunning;
 
     // Native system CPU tracking
     private ulong _prevIdle, _prevKernel, _prevUser;
@@ -75,7 +92,7 @@ internal sealed class ZeroFramePerfLogger : IDisposable
     private bool _wasGameForeground;
     private string? _lastForegroundGame;
 
-    // Live shared telemetry fed by widget/controller
+    // Live shared telemetry fed by persistent TelemetryService (independent of widget visibility)
     private volatile bool _recordingActive;
     private volatile bool _obsConnected;
     private double _obsFps;
@@ -94,8 +111,9 @@ internal sealed class ZeroFramePerfLogger : IDisposable
     private DateTime _lastSummaryWriteUtc = DateTime.MinValue;
     private bool _disposed;
 
-    public ZeroFramePerfLogger(string appDataDir)
+    public ZeroFramePerfLogger(string appDataDir, SharedRtssReader rtssReader)
     {
+        _rtssReader = rtssReader;
         _logDir = Path.Combine(appDataDir, "logs", "perf");
         _summaryPath = Path.Combine(_logDir, "latest-summary.json");
         Directory.CreateDirectory(_logDir);
@@ -156,7 +174,7 @@ internal sealed class ZeroFramePerfLogger : IDisposable
     private void TickOnce()
     {
         var nowUtc = DateTime.UtcNow;
-        var rtss = RtssFpsReader.TryReadActiveGame();
+        var rtss = _rtssReader.TryReadActiveGame();
         double sysCpu = SampleSystemCpuPct();
         double ramPct = SampleRamUsedPct();
 
@@ -175,19 +193,39 @@ internal sealed class ZeroFramePerfLogger : IDisposable
         bool gameRunning = rtss != null || !string.IsNullOrEmpty(activeGame);
         if (!gameRunning)
         {
+            bool justExited = _wasGameRunning;
+            _wasGameRunning = false;
             _wasGameForeground = false;
             _lastForegroundGame = null;
+            _rollingCpuPrev.Clear();
+            _latestRollingCulprits.Clear();
             lock (_stateLock)
             {
                 _lastFps = null;
                 _fpsWindow.Clear();
+                _preDropRing.Clear();
             }
-            if ((nowUtc - _lastSummaryWriteUtc).TotalSeconds >= 10.0)
+            if (justExited)
+            {
+                FlushBufferSync();
+                _lastFlushUtc = nowUtc;
+                WriteSummaryFile(false, null);
+                _lastSummaryWriteUtc = nowUtc;
+            }
+            else if ((nowUtc - _lastSummaryWriteUtc).TotalSeconds >= 15.0)
             {
                 WriteSummaryFile(false, null);
                 _lastSummaryWriteUtc = nowUtc;
             }
             return;
+        }
+        _wasGameRunning = true;
+        _tickCounter++;
+
+        // Update cheap rolling CPU baseline for known background suspects every 2 seconds
+        if (_tickCounter % 2 == 0)
+        {
+            UpdateRollingSuspectCpu();
         }
 
         // Ultra-fast foreground window check (<0.01 ms) to detect exact Alt-Tab / Focus Steals!
@@ -274,12 +312,18 @@ internal sealed class ZeroFramePerfLogger : IDisposable
         string tsIso = nowUtc.ToString("O");
         bool recOn = _recordingActive;
         List<PerfCulpritInfo>? dropCulprits = null;
+        List<PerfRingTick>? preDropSnapshot = null;
 
-        // Only run a lightweight culprit check on an actual in-focus FPS drop (max once every 12s!)
+        // Only run culprit capture on an actual in-focus FPS drop (max once every 12s!)
         if (isDrop && (nowUtc - _lastDropLoggedUtc).TotalSeconds >= 12.0)
         {
             _lastDropLoggedUtc = nowUtc;
-            dropCulprits = SampleHeavyProcessesOneShot(activeGame);
+            // Capture pre-drop ring buffer (last ~5s leading into the drop)
+            lock (_stateLock)
+            {
+                preDropSnapshot = new List<PerfRingTick>(_preDropRing);
+            }
+            dropCulprits = CollectDropCulprits(activeGame);
 
             var ev = new PerfDropEvent(
                 tsIso,
@@ -304,10 +348,17 @@ internal sealed class ZeroFramePerfLogger : IDisposable
             WriteSummaryFile(true, activeGame);
             _lastSummaryWriteUtc = nowUtc;
         }
-        else if ((nowUtc - _lastSummaryWriteUtc).TotalSeconds >= 6.0)
+        else if ((nowUtc - _lastSummaryWriteUtc).TotalSeconds >= 30.0)
         {
+            // Deferred summary cadence (30s) during active gameplay to minimize file churn
             WriteSummaryFile(true, activeGame);
             _lastSummaryWriteUtc = nowUtc;
+        }
+
+        lock (_stateLock)
+        {
+            _preDropRing.Enqueue(new PerfRingTick(tsIso, Math.Round(currentFps, 1), Math.Round(currentFt, 2), Math.Round(sysCpu, 1), isGameFg));
+            while (_preDropRing.Count > 6) _preDropRing.Dequeue();
         }
 
         string line = JsonSerializer.Serialize(new
@@ -323,7 +374,8 @@ internal sealed class ZeroFramePerfLogger : IDisposable
             cpu = Math.Round(sysCpu, 1),
             ram = Math.Round(ramPct, 1),
             drop = isDrop,
-            top = dropCulprits
+            top = dropCulprits,
+            pre = preDropSnapshot
         });
 
         lock (_stateLock)
@@ -331,36 +383,92 @@ internal sealed class ZeroFramePerfLogger : IDisposable
             _writeBuffer.Add(line);
         }
 
-        if ((nowUtc - _lastFlushUtc).TotalSeconds >= 15.0)
+        if ((nowUtc - _lastFlushUtc).TotalSeconds >= 30.0 || isDrop)
         {
             FlushBufferSync();
             _lastFlushUtc = nowUtc;
         }
     }
 
-    private List<PerfCulpritInfo> SampleHeavyProcessesOneShot(string? activeGameExe)
+    private void UpdateRollingSuspectCpu()
     {
-        // Fast 200ms delta strictly on a real FPS drop (never runs continuously!)
+        long nowTick = Environment.TickCount64;
+        var seenPids = new HashSet<int>();
+        var currentList = new List<PerfCulpritInfo>();
+
+        foreach (string procName in TrackedSuspectNames)
+        {
+            Process[] procs;
+            try { procs = Process.GetProcessesByName(procName); }
+            catch { continue; }
+
+            foreach (var p in procs)
+            {
+                try
+                {
+                    if (p.Id <= 4) continue;
+                    seenPids.Add(p.Id);
+                    var cpuNow = p.TotalProcessorTime;
+                    double ramMb = p.WorkingSet64 / (1024.0 * 1024.0);
+
+                    if (_rollingCpuPrev.TryGetValue(p.Id, out var prev))
+                    {
+                        double elapsedMs = Math.Max(1.0, nowTick - prev.TickMs);
+                        double dCpuMs = (cpuNow - prev.Cpu).TotalMilliseconds;
+                        double cpuPct = Math.Clamp((dCpuMs / (elapsedMs * _cpuCount)) * 100.0, 0, 100);
+                        if (cpuPct >= 0.4)
+                        {
+                            currentList.Add(new PerfCulpritInfo(p.ProcessName, p.Id, Math.Round(cpuPct, 1), Math.Round(ramMb, 0)));
+                        }
+                    }
+                    _rollingCpuPrev[p.Id] = (p.ProcessName, cpuNow, ramMb, nowTick);
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+        }
+
+        // Prune exited PIDs from rolling cache
+        var stale = _rollingCpuPrev.Keys.Where(pid => !seenPids.Contains(pid)).ToList();
+        foreach (int pid in stale) _rollingCpuPrev.Remove(pid);
+
+        _latestRollingCulprits = currentList
+            .OrderByDescending(c => c.CpuPct)
+            .Take(6)
+            .ToList();
+    }
+
+    private List<PerfCulpritInfo> CollectDropCulprits(string? activeGameExe)
+    {
+        // Refresh rolling suspects right away (captures CPU spikes that occurred IMMEDIATELY BEFORE the drop!)
+        UpdateRollingSuspectCpu();
+        var merged = new Dictionary<int, PerfCulpritInfo>();
+        foreach (var rc in _latestRollingCulprits)
+        {
+            merged[rc.Pid] = rc;
+        }
+
+        // Supplement with a Stopwatch-timed 120ms full-process delta (including <40 MB processes like powershell/tasklist)
         string gameStem = string.IsNullOrEmpty(activeGameExe) ? "" : Path.GetFileNameWithoutExtension(activeGameExe);
         var snap1 = new Dictionary<int, (string Name, TimeSpan Cpu, double RamMb)>();
-        var byName = new Dictionary<string, (double CpuPct, double RamMb)>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
+            var sw = Stopwatch.StartNew();
             foreach (var p in Process.GetProcesses())
             {
                 try
                 {
                     if (p.Id <= 4 || string.Equals(p.ProcessName, gameStem, StringComparison.OrdinalIgnoreCase)) continue;
                     double ramMb = p.WorkingSet64 / (1024.0 * 1024.0);
-                    if (ramMb < 40) continue; // ignore tiny idle background services
                     snap1[p.Id] = (p.ProcessName, p.TotalProcessorTime, ramMb);
                 }
                 catch { }
                 finally { p.Dispose(); }
             }
 
-            Thread.Sleep(180);
+            Thread.Sleep(120);
+            double elapsedMs = Math.Max(50.0, sw.Elapsed.TotalMilliseconds);
 
             foreach (var kv in snap1)
             {
@@ -368,13 +476,14 @@ internal sealed class ZeroFramePerfLogger : IDisposable
                 {
                     using var p = Process.GetProcessById(kv.Key);
                     double dCpuMs = (p.TotalProcessorTime - kv.Value.Cpu).TotalMilliseconds;
-                    double cpuPct = Math.Clamp((dCpuMs / (180.0 * _cpuCount)) * 100.0, 0, 100);
-                    if (cpuPct >= 0.3 || kv.Value.RamMb >= 250)
+                    double cpuPct = Math.Clamp((dCpuMs / (elapsedMs * _cpuCount)) * 100.0, 0, 100);
+                    if (cpuPct >= 0.4)
                     {
-                        if (byName.TryGetValue(kv.Value.Name, out var agg))
-                            byName[kv.Value.Name] = (agg.CpuPct + cpuPct, agg.RamMb + kv.Value.RamMb);
-                        else
-                            byName[kv.Value.Name] = (cpuPct, kv.Value.RamMb);
+                        var info = new PerfCulpritInfo(kv.Value.Name, kv.Key, Math.Round(cpuPct, 1), Math.Round(kv.Value.RamMb, 0));
+                        if (!merged.TryGetValue(kv.Key, out var existing) || info.CpuPct > existing.CpuPct)
+                        {
+                            merged[kv.Key] = info;
+                        }
                     }
                 }
                 catch { }
@@ -382,11 +491,10 @@ internal sealed class ZeroFramePerfLogger : IDisposable
         }
         catch { }
 
-        return byName
-            .OrderByDescending(kv => kv.Value.CpuPct)
-            .ThenByDescending(kv => kv.Value.RamMb)
-            .Take(4)
-            .Select(kv => new PerfCulpritInfo(kv.Key, Math.Round(kv.Value.CpuPct, 1), Math.Round(kv.Value.RamMb, 0)))
+        return merged.Values
+            .OrderByDescending(c => c.CpuPct)
+            .ThenByDescending(c => c.RamMb)
+            .Take(6)
             .ToList();
     }
 

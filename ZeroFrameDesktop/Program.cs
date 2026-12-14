@@ -65,10 +65,14 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     private readonly Icon _appIcon;
     private readonly ToolStripMenuItem _startupItem;
     private readonly ToolStripMenuItem _micHypeItem;
+    private readonly ToolStripMenuItem _gameBoostItem;
     private readonly ToolStripMenuItem _widgetItem;
     private readonly HotkeyMessageWindow _hotkeyWindow;
     private readonly MicHypeMonitor _micMonitor;
+    private readonly SharedRtssReader _rtssReader;
     private readonly ZeroFramePerfLogger _perfLogger;
+    private readonly GameBoostService _gameBoost;
+    private readonly ZeroFrameTelemetryService _telemetry;
     private readonly ZeroFrameMonitorWidget _monitorWidget;
     private readonly SynchronizationContext _uiSync;
     private readonly CancellationTokenSource _cts = new();
@@ -114,6 +118,19 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             ShowBalloon("ZeroFrame", _micHypeItem.Checked ? "Vocal detector (Laugh / Rage / Hype) armed." : "Vocal detector paused.");
         };
 
+        _gameBoostItem = new ToolStripMenuItem("Auto Game Boost (Max-FPS)")
+        {
+            CheckOnClick = true,
+            Checked = true
+        };
+        _gameBoostItem.Click += (_, _) =>
+        {
+            _gameBoost.SetEnabled(_gameBoostItem.Checked);
+            ShowBalloon("ZeroFrame", _gameBoostItem.Checked
+                ? "Auto Game Boost armed (lowers background apps & pauses wallpaper in-game, fully reversible)."
+                : "Auto Game Boost paused (all priorities restored).");
+        };
+
         _widgetItem = new ToolStripMenuItem("2nd-Monitor Telemetry Widget")
         {
             CheckOnClick = true,
@@ -136,6 +153,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         menu.Items.Add("Drop Bookmark (F10)", null, (_, _) => _ = TriggerBookmarkAsync());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_micHypeItem);
+        menu.Items.Add(_gameBoostItem);
         menu.Items.Add("Open Clips Folder", null, (_, _) => _ = OpenClipsFolderAsync());
         menu.Items.Add("Open FPS Perf Logs", null, (_, _) =>
         {
@@ -175,13 +193,22 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         StartIpcListener();
         EnsureBackendStarted();
 
-        // Zero-FPS-Tax Native C# Background Performance & FPS-Drop Logger (always runs even if widget is hidden!)
-        _perfLogger = new ZeroFramePerfLogger(_appDataDir);
-
-        // Zero-GPU-tax native C# GDI+ 2nd-monitor telemetry widget (auto-anchors on secondary display)
-        _monitorWidget = new ZeroFrameMonitorWidget(
+        // Single shared RTSS reader + decoupled background PerfLogger + safe reversible Game Boost + persistent TelemetryService
+        _rtssReader = new SharedRtssReader();
+        _perfLogger = new ZeroFramePerfLogger(_appDataDir, _rtssReader);
+        _gameBoost = new GameBoostService(_appDataDir, enabled: _gameBoostItem.Checked);
+        _telemetry = new ZeroFrameTelemetryService(
             BaseUrl,
+            _rtssReader,
+            _perfLogger,
+            _gameBoost,
+            () => _backendProc is { HasExited: false } p ? p.Id : null
+        );
+
+        // Zero-GPU-tax native C# GDI+ 2nd-monitor telemetry widget (subscribes to TelemetryService; 0 work when hidden)
+        _monitorWidget = new ZeroFrameMonitorWidget(
             Path.Combine(_appDataDir, "widget-prefs.json"),
+            _telemetry,
             _perfLogger,
             () => _micHypeItem.Checked,
             () => _uiSync.Post(_ => OpenStudioWindow(), null),
@@ -540,7 +567,10 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     {
         _isQuitting = true;
         _cts.Cancel();
+        _telemetry.Dispose();
+        _gameBoost.Dispose();
         _perfLogger.Dispose();
+        _rtssReader.Dispose();
         _micMonitor.Dispose();
         _hotkeyWindow.Dispose();
         _trayIcon.Visible = false;
@@ -753,8 +783,12 @@ internal sealed class MicHypeMonitor : IDisposable
     private volatile bool _enabled = true;
     private volatile bool _disposed;
 
+    private const uint CallbackEvent = 0x00050000;
+    private const uint WhdrDone = 0x00000001;
+
     private IntPtr _hWaveIn = IntPtr.Zero;
-    private NativeMethods.WaveInProc? _callbackPin;
+    private AutoResetEvent? _waveEvent;
+    private Thread? _workerThread;
     private readonly List<(GCHandle HeaderHandle, GCHandle DataHandle)> _buffers = new();
 
     public MicHypeMonitor(Action<string, double, double, double, int, int, double, double> onVocalEvent)
@@ -779,9 +813,16 @@ internal sealed class MicHypeMonitor : IDisposable
                 cbSize = 0
             };
 
-            _callbackPin = OnWaveInCallback;
-            uint res = NativeMethods.waveInOpen(out _hWaveIn, uint.MaxValue, ref fmt, _callbackPin, IntPtr.Zero, CallbackFunction);
-            if (res != 0 || _hWaveIn == IntPtr.Zero) return;
+            // Use CALLBACK_EVENT + dedicated worker thread (WinMM forbids calling waveInAddBuffer inside CALLBACK_FUNCTION!)
+            _waveEvent = new AutoResetEvent(false);
+            IntPtr eventHandle = _waveEvent.SafeWaitHandle.DangerousGetHandle();
+            uint res = NativeMethods.waveInOpenEvent(out _hWaveIn, uint.MaxValue, ref fmt, eventHandle, IntPtr.Zero, CallbackEvent);
+            if (res != 0 || _hWaveIn == IntPtr.Zero)
+            {
+                _waveEvent.Dispose();
+                _waveEvent = null;
+                return;
+            }
 
             int headerSize = Marshal.SizeOf<NativeMethods.WAVEHDR>();
             for (int i = 0; i < BufferCount; i++)
@@ -798,6 +839,14 @@ internal sealed class MicHypeMonitor : IDisposable
                 NativeMethods.waveInAddBuffer(_hWaveIn, hdrHandle.AddrOfPinnedObject(), (uint)headerSize);
                 _buffers.Add((hdrHandle, dataHandle));
             }
+
+            _workerThread = new Thread(RunAudioLoop)
+            {
+                IsBackground = true,
+                Name = "ZeroFrameMicHype",
+                Priority = ThreadPriority.BelowNormal
+            };
+            _workerThread.Start();
             NativeMethods.waveInStart(_hWaveIn);
         }
         catch
@@ -806,59 +855,72 @@ internal sealed class MicHypeMonitor : IDisposable
         }
     }
 
-    private void OnWaveInCallback(IntPtr hwi, uint uMsg, IntPtr dwInstance, IntPtr dwParam1, IntPtr dwParam2)
+    private void RunAudioLoop()
     {
-        if (_disposed || uMsg != WimData || dwParam1 == IntPtr.Zero) return;
-        try
+        int headerSize = Marshal.SizeOf<NativeMethods.WAVEHDR>();
+        while (!_disposed && _waveEvent != null)
         {
-            var hdr = Marshal.PtrToStructure<NativeMethods.WAVEHDR>(dwParam1);
-            int bytes = (int)hdr.dwBytesRecorded;
-            if (_enabled && bytes >= SubFrameSamples * 2 && hdr.lpData != IntPtr.Zero)
-            {
-                int totalSamples = bytes / 2;
-                int subCount = totalSamples / SubFrameSamples;
-                for (int sf = 0; sf < subCount; sf++)
-                {
-                    int start = sf * SubFrameSamples;
-                    double sumSq = 0;
-                    int maxAbs = 0;
-                    int clipped = 0;
-                    int zc = 0;
-                    int prevSign = 0;
+            if (!_waveEvent.WaitOne(250)) continue;
+            if (_disposed || _hWaveIn == IntPtr.Zero) break;
 
-                    for (int i = 0; i < SubFrameSamples; i++)
+            for (int b = 0; b < _buffers.Count; b++)
+            {
+                if (_disposed || _hWaveIn == IntPtr.Zero) break;
+                IntPtr hdrPtr = _buffers[b].HeaderHandle.AddrOfPinnedObject();
+                try
+                {
+                    var hdr = Marshal.PtrToStructure<NativeMethods.WAVEHDR>(hdrPtr);
+                    if ((hdr.dwFlags & WhdrDone) == 0) continue;
+
+                    int bytes = (int)hdr.dwBytesRecorded;
+                    if (_enabled && bytes >= SubFrameSamples * 2 && hdr.lpData != IntPtr.Zero)
                     {
-                        short s = Marshal.ReadInt16(hdr.lpData, (start + i) * 2);
-                        int abs = s < 0 ? -s : s;
-                        double norm = s / 32768.0;
-                        sumSq += norm * norm;
-                        if (abs > maxAbs) maxAbs = abs;
-                        if (abs >= 30500) clipped++;
-                        int sign = s >= 0 ? 1 : -1;
-                        if (i > 0 && sign != prevSign && abs > 220) zc++;
-                        prevSign = sign;
+                        int totalSamples = bytes / 2;
+                        int subCount = totalSamples / SubFrameSamples;
+                        for (int sf = 0; sf < subCount; sf++)
+                        {
+                            int start = sf * SubFrameSamples;
+                            double sumSq = 0;
+                            int maxAbs = 0;
+                            int clipped = 0;
+                            int zc = 0;
+                            int prevSign = 0;
+
+                            for (int i = 0; i < SubFrameSamples; i++)
+                            {
+                                short s = Marshal.ReadInt16(hdr.lpData, (start + i) * 2);
+                                int abs = s < 0 ? -s : s;
+                                double norm = s / 32768.0;
+                                sumSq += norm * norm;
+                                if (abs > maxAbs) maxAbs = abs;
+                                if (abs >= 30500) clipped++;
+                                int sign = s >= 0 ? 1 : -1;
+                                if (i > 0 && sign != prevSign && abs > 220) zc++;
+                                prevSign = sign;
+                            }
+
+                            double rms = Math.Sqrt(sumSq / SubFrameSamples);
+                            double peak = maxAbs / 32768.0;
+                            ProcessSubFrame(new SubFrame
+                            {
+                                RmsDb = rms > 1e-6 ? 20.0 * Math.Log10(rms) : -96.0,
+                                PeakDb = peak > 1e-6 ? 20.0 * Math.Log10(peak) : -96.0,
+                                ClipRatio = (double)clipped / SubFrameSamples,
+                                Zcr = (double)zc / SubFrameSamples
+                            });
+                        }
                     }
 
-                    double rms = Math.Sqrt(sumSq / SubFrameSamples);
-                    double peak = maxAbs / 32768.0;
-                    ProcessSubFrame(new SubFrame
+                    if (!_disposed && _hWaveIn != IntPtr.Zero)
                     {
-                        RmsDb = rms > 1e-6 ? 20.0 * Math.Log10(rms) : -96.0,
-                        PeakDb = peak > 1e-6 ? 20.0 * Math.Log10(peak) : -96.0,
-                        ClipRatio = (double)clipped / SubFrameSamples,
-                        Zcr = (double)zc / SubFrameSamples
-                    });
+                        NativeMethods.waveInAddBuffer(_hWaveIn, hdrPtr, (uint)headerSize);
+                    }
+                }
+                catch
+                {
+                    // ignore shutdown race
                 }
             }
-
-            if (!_disposed && _hWaveIn != IntPtr.Zero)
-            {
-                NativeMethods.waveInAddBuffer(_hWaveIn, dwParam1, (uint)Marshal.SizeOf<NativeMethods.WAVEHDR>());
-            }
-        }
-        catch
-        {
-            // ignore callback race during shutdown
         }
     }
 
@@ -1035,6 +1097,8 @@ internal sealed class MicHypeMonitor : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        try { _waveEvent?.Set(); } catch { }
+        try { _workerThread?.Join(500); } catch { }
         if (_hWaveIn != IntPtr.Zero)
         {
             try
@@ -1053,6 +1117,8 @@ internal sealed class MicHypeMonitor : IDisposable
             }
             _hWaveIn = IntPtr.Zero;
         }
+        _waveEvent?.Dispose();
+        _waveEvent = null;
         foreach (var (hdrHandle, dataHandle) in _buffers)
         {
             if (hdrHandle.IsAllocated) hdrHandle.Free();
@@ -1184,6 +1250,9 @@ internal static class NativeMethods
 
     [DllImport("winmm.dll")]
     internal static extern uint waveInOpen(out IntPtr hWaveIn, uint uDeviceID, ref WAVEFORMATEX lpFormat, WaveInProc dwCallback, IntPtr dwInstance, uint fdwOpen);
+
+    [DllImport("winmm.dll", EntryPoint = "waveInOpen")]
+    internal static extern uint waveInOpenEvent(out IntPtr hWaveIn, uint uDeviceID, ref WAVEFORMATEX lpFormat, IntPtr hEvent, IntPtr dwInstance, uint fdwOpen);
 
     [DllImport("winmm.dll")]
     internal static extern uint waveInPrepareHeader(IntPtr hWaveIn, IntPtr lpWaveInHdr, uint uSize);
