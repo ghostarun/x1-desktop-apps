@@ -468,6 +468,16 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     {
         try
         {
+            // Never emit vocal hype clips when no game is running or while full_match is in idle standby
+            var snap = _telemetry?.LatestSnapshot;
+            if (snap != null)
+            {
+                if (string.Equals(snap.Mode, "full_match", StringComparison.OrdinalIgnoreCase) && !snap.RecordingActive)
+                    return;
+                if (string.IsNullOrEmpty(snap.ActiveProcess) && !snap.RecordingActive)
+                    return;
+            }
+
             string payload = JsonSerializer.Serialize(new
             {
                 kind,

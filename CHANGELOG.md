@@ -12,6 +12,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.5.3] — 2026-12-14
+
+**Git tag:** `zeroframe-v6.5.3` · **Matching controller/studio release:** `zeroframe` `v6.5.3`
+
+### Fixed
+- **Off-Game Mic Hype Guard (`ZeroFrameDesktop/Program.cs`):** `SendMicHypeEventAsync` now checks `_telemetry.LatestSnapshot` and silently skips posting vocal hype events when no game is running (`ActiveProcess` empty) or while `full_match` mode is in idle standby (`!RecordingActive`).
+
+---
+
 ## [ZeroFrameDesktop 6.5.0] — 2026-12-14
 
 **Git tag:** `zeroframe-v6.5.0` · **Matching controller/studio release:** `zeroframe` `v6.5.0`
