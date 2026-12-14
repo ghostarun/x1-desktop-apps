@@ -231,6 +231,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             _gameBoost,
             () => _backendProc is { HasExited: false } p ? p.Id : null
         );
+        _telemetry.QueueAlertReceived += alert => _uiSync.Post(_ => HandleQueueAlert(alert), null);
 
         // Zero-GPU-tax native C# GDI+ 2nd-monitor telemetry widget (subscribes to TelemetryService; 0 work when hidden)
         _monitorWidget = new ZeroFrameMonitorWidget(
@@ -439,7 +440,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         psi.Environment["ZEROFRAME_PORT"] = Port.ToString();
         psi.Environment["ZEROFRAME_DB_PATH"] = dbPath;
         psi.Environment["ZEROFRAME_PORTABLE_ROOT"] = AppContext.BaseDirectory.TrimEnd('\\');
-        psi.Environment["ZEROFRAME_APP_VERSION"] = "6.6.0";
+        psi.Environment["ZEROFRAME_APP_VERSION"] = "6.7.0";
         psi.Environment["ZEROFRAME_GAME_BOOST_ENABLED"] = _gameBoostItem.Checked ? "true" : "false";
         psi.Environment["SEED_DEMO"] = "false";
 
@@ -724,7 +725,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             {
                 generatedAt = DateTime.UtcNow.ToString("O"),
                 source = "desktop_offline_fallback",
-                appVersion = "6.6.0",
+                appVersion = "6.7.0",
                 os = Environment.OSVersion.VersionString,
                 arch = RuntimeInformation.OSArchitecture.ToString(),
                 controllerRunning = _backendProc is { HasExited: false },
@@ -775,6 +776,26 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         catch
         {
             // ignore
+        }
+    }
+
+    private void HandleQueueAlert(DesktopQueueAlertPayload alert)
+    {
+        try
+        {
+            if (alert.PlayChime)
+            {
+                QueueAlertDesktopActions.PlayLocalChimeAsync(alert.UrgentChime);
+            }
+            if (alert.AutoFocus && !string.IsNullOrWhiteSpace(alert.ActiveProcess))
+            {
+                QueueAlertDesktopActions.TryAutoFocusGameWindow(alert.ActiveProcess);
+            }
+            ShowBalloon(alert.Title, alert.Body);
+        }
+        catch
+        {
+            // never disrupt tray host
         }
     }
 

@@ -1,0 +1,206 @@
+using System.Diagnostics;
+using System.Media;
+using System.Runtime.InteropServices;
+
+namespace ZeroFrameDesktop;
+
+internal sealed record DesktopQueueAlertPayload(
+    int Seq,
+    string Kind,
+    string? Game,
+    string? ActiveProcess,
+    string Title,
+    string Body,
+    bool PlayChime,
+    bool UrgentChime,
+    bool AutoFocus,
+    int? RemainingSec,
+    long? KickEpoch,
+    DateTime CreatedAtUtc
+);
+
+/// <summary>
+/// 100% Read-Only Desktop Alert Actions for Match Found & OW2 Inactivity Warnings.
+/// - Synthesizes crisp Windows audio chimes in memory (plays even when game audio is muted).
+/// - Opt-in Auto-Focus uses standard Win32 ShowWindow/SetForegroundWindow/FlashWindowEx ONLY
+///   (strictly ZERO keyboard/mouse input injection and ZERO game memory hooks).
+/// </summary>
+internal static class QueueAlertDesktopActions
+{
+    private const int SwRestore = 9;
+    private const uint FlashwAll = 3;
+    private const uint FlashwTimerNoFg = 12;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FLASHWINFO
+    {
+        public uint cbSize;
+        public IntPtr hwnd;
+        public uint dwFlags;
+        public uint uCount;
+        public uint dwTimeout;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
+
+    public static void PlayLocalChimeAsync(bool urgent)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                byte[] wav = urgent ? BuildUrgentInactivityChimeWav() : BuildMatchFoundChimeWav();
+                using var ms = new MemoryStream(wav);
+                using var player = new SoundPlayer(ms);
+                player.PlaySync();
+            }
+            catch
+            {
+                try { SystemSounds.Exclamation.Play(); } catch { }
+            }
+        });
+    }
+
+    public static bool TryAutoFocusGameWindow(string? activeProcess)
+    {
+        if (string.IsNullOrWhiteSpace(activeProcess)) return false;
+        string procName = Path.GetFileNameWithoutExtension(activeProcess.Trim());
+        if (string.IsNullOrWhiteSpace(procName)) return false;
+
+        // Strictly allow-list supported competitive game windows only
+        if (!procName.Equals("Overwatch", StringComparison.OrdinalIgnoreCase) &&
+            !procName.Equals("VALORANT-Win64-Shipping", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        try
+        {
+            var procs = Process.GetProcessesByName(procName);
+            foreach (var p in procs)
+            {
+                try
+                {
+                    IntPtr hwnd = p.MainWindowHandle;
+                    if (hwnd == IntPtr.Zero) continue;
+
+                    if (GetForegroundWindow() == hwnd)
+                    {
+                        return true;
+                    }
+
+                    if (IsIconic(hwnd))
+                    {
+                        ShowWindow(hwnd, SwRestore);
+                    }
+
+                    bool focused = SetForegroundWindow(hwnd);
+                    if (!focused)
+                    {
+                        var fwi = new FLASHWINFO
+                        {
+                            cbSize = (uint)Marshal.SizeOf<FLASHWINFO>(),
+                            hwnd = hwnd,
+                            dwFlags = FlashwAll | FlashwTimerNoFg,
+                            uCount = 4,
+                            dwTimeout = 0
+                        };
+                        FlashWindowEx(ref fwi);
+                    }
+                    return true;
+                }
+                finally
+                {
+                    p.Dispose();
+                }
+            }
+        }
+        catch
+        {
+            // non-fatal
+        }
+        return false;
+    }
+
+    private static byte[] BuildMatchFoundChimeWav() =>
+        SynthesizeTonesWav(new (double FreqHz, int DurationMs, int GapMs)[]
+        {
+            (587.33, 130, 35),  // D5
+            (880.00, 240, 0),   // A5
+        }, amplitude: 0.42);
+
+    private static byte[] BuildUrgentInactivityChimeWav() =>
+        SynthesizeTonesWav(new (double FreqHz, int DurationMs, int GapMs)[]
+        {
+            (880.00, 110, 45),   // A5
+            (1046.50, 110, 45),  // C6
+            (1318.51, 220, 0),   // E6
+        }, amplitude: 0.55);
+
+    private static byte[] SynthesizeTonesWav((double FreqHz, int DurationMs, int GapMs)[] notes, double amplitude)
+    {
+        const int sampleRate = 44100;
+        int totalSamples = notes.Sum(n => (sampleRate * (n.DurationMs + n.GapMs)) / 1000);
+        int dataBytes = totalSamples * 2;
+
+        using var ms = new MemoryStream(44 + dataBytes);
+        using var bw = new BinaryWriter(ms);
+
+        // RIFF WAV header (16-bit PCM mono 44.1 kHz)
+        bw.Write("RIFF".ToCharArray());
+        bw.Write(36 + dataBytes);
+        bw.Write("WAVE".ToCharArray());
+        bw.Write("fmt ".ToCharArray());
+        bw.Write(16);               // PCM chunk size
+        bw.Write((short)1);         // PCM format
+        bw.Write((short)1);         // Mono
+        bw.Write(sampleRate);
+        bw.Write(sampleRate * 2);   // Byte rate
+        bw.Write((short)2);         // Block align
+        bw.Write((short)16);        // Bits per sample
+        bw.Write("data".ToCharArray());
+        bw.Write(dataBytes);
+
+        foreach (var note in notes)
+        {
+            int toneSamples = (sampleRate * note.DurationMs) / 1000;
+            int gapSamples = (sampleRate * note.GapMs) / 1000;
+            int fadeSamples = Math.Max(1, Math.Min(toneSamples / 5, sampleRate * 12 / 1000));
+
+            for (int i = 0; i < toneSamples; i++)
+            {
+                double t = (double)i / sampleRate;
+                double env = 1.0;
+                if (i < fadeSamples) env = (double)i / fadeSamples;
+                else if (i > toneSamples - fadeSamples) env = (double)(toneSamples - i) / fadeSamples;
+
+                double wave = 0.80 * Math.Sin(2.0 * Math.PI * note.FreqHz * t)
+                            + 0.20 * Math.Sin(2.0 * Math.PI * note.FreqHz * 2.0 * t);
+                short sample = (short)Math.Clamp(wave * env * amplitude * 32767.0, short.MinValue, short.MaxValue);
+                bw.Write(sample);
+            }
+
+            for (int i = 0; i < gapSamples; i++)
+            {
+                bw.Write((short)0);
+            }
+        }
+
+        bw.Flush();
+        return ms.ToArray();
+    }
+}

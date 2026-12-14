@@ -24,6 +24,18 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 6.7.0] — 2026-12-14
+
+**Git tag:** `zeroframe-v6.7.0` · **Matching controller/studio release:** `zeroframe` `v6.7.0`
+
+### Added
+- **Read-Only Match Found & Queue Alert Desktop Actions (`QueueAlertService.cs`, `TelemetryService.cs`, `MonitorWidget.cs`, `Program.cs`):**
+  - Added synthesized 44.1 kHz 16-bit PCM **Local Windows Chime** (normal Match Found + urgent 3-tone OW2 Inactivity Warning) playing via Windows default audio even when game audio is muted.
+  - Added opt-in **Auto-Focus Game Window** (`ShowWindow(SW_RESTORE)` + `SetForegroundWindow` + `FlashWindowEx` fallback) for `Overwatch.exe` and `VALORANT-Win64-Shipping.exe` with **zero keyboard/mouse input injection**.
+  - Added live **`⚠ INACTIVITY WARNING · KICKOUT IN Xs`** countdown banner chip inside the 2nd-monitor widget when OW2's inactivity banner is detected.
+
+---
+
 ## [ZeroFrameDesktop 6.6.0] — 2026-12-14
 
 **Git tag:** `zeroframe-v6.6.0` · **Matching controller/studio release:** `zeroframe` `v6.6.0`

@@ -8,10 +8,10 @@
     <AssemblyName>ZeroFrame</AssemblyName>
     <RootNamespace>ZeroFrameDesktop</RootNamespace>
     <ApplicationIcon>ZeroFrame.ico</ApplicationIcon>
-    <Version>6.6.0</Version>
-    <AssemblyVersion>6.6.0.0</AssemblyVersion>
-    <FileVersion>6.6.0.0</FileVersion>
-    <InformationalVersion>6.6.0</InformationalVersion>
+    <Version>6.7.0</Version>
+    <AssemblyVersion>6.7.0.0</AssemblyVersion>
+    <FileVersion>6.7.0.0</FileVersion>
+    <InformationalVersion>6.7.0</InformationalVersion>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>
   <ItemGroup>

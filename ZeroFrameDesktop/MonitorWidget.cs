@@ -95,6 +95,7 @@ internal sealed class WidgetTelemetrySnapshot
     public string? LastVocalKind { get; set; }
     public string? LastVocalLabel { get; set; }
     public DateTime? LastVocalAtUtc { get; set; }
+    public long? InactivityKickEpoch { get; set; }
     public List<AudioTrackLevel> AudioTracks { get; set; } = new();
     public RtssReading? Rtss { get; set; }
 }
@@ -380,11 +381,16 @@ internal sealed class ZeroFrameMonitorWidget : Form
         _prefs.Save(_prefsPath);
     }
 
+    private bool HasActiveInactivityBanner() =>
+        _snap.InactivityKickEpoch.HasValue &&
+        _snap.InactivityKickEpoch.Value > DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
     private int ComputeDesiredHeight()
     {
-        if (IsZeroImpact()) return 90;
-        if (_prefs.CompactMode) return 108;
-        int h = 44; // header
+        int extra = HasActiveInactivityBanner() ? 30 : 0;
+        if (IsZeroImpact()) return 90 + extra;
+        if (_prefs.CompactMode) return 108 + extra;
+        int h = 44 + extra; // header + optional live inactivity countdown chip
         if (_prefs.ShowFpsGraph) h += 134;
         if (_prefs.ShowCaptureStats) h += 58;
         if (_prefs.ShowAudioMeters) h += 64;
@@ -762,6 +768,30 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
         // ─── HEADER BAR (Always shows live Recording Status + Match State) ───
         y = DrawHeader(g, pad, y, innerW);
+
+        // Live OW2 Inactivity Kickout Countdown Banner Chip (if active)
+        if (_snap.InactivityKickEpoch.HasValue)
+        {
+            long rem = Math.Max(0, _snap.InactivityKickEpoch.Value - DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (rem > 0)
+            {
+                using var warnBg = new SolidBrush(Color.FromArgb(230, 145, 22, 34));
+                using var warnBorder = new Pen(ColRed, 1.2f);
+                var warnRect = new Rectangle(pad, y + 4, innerW, 24);
+                using var warnPath = CreateRoundedRect(warnRect, 6);
+                g.FillPath(warnBg, warnPath);
+                g.DrawPath(warnBorder, warnPath);
+                TextRenderer.DrawText(
+                    g,
+                    $"⚠ INACTIVITY WARNING · KICKOUT IN {rem}s — MOVE IN-GAME!",
+                    _fBold,
+                    warnRect,
+                    Color.White,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
+                );
+                y += 30;
+            }
+        }
 
         if (IsZeroImpact())
         {

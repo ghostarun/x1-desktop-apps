@@ -224,11 +224,13 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
 
     private WidgetTelemetrySnapshot _latest = new();
     private volatile string _telemetryMode = "monitor_and_store";
+    private int _lastQueueAlertSeq;
     private DateTime? _recStartedUtc;
     private bool _wasRecording;
     private bool _disposed;
 
     public event Action<WidgetTelemetrySnapshot, bool>? SnapshotUpdated;
+    public event Action<DesktopQueueAlertPayload>? QueueAlertReceived;
 
     public string TelemetryMode => _telemetryMode;
 
@@ -292,8 +294,14 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                 // Never crash telemetry loop
             }
 
-            // Zero Impact: 8s minimal check (GameBoost only). Otherwise 5s in-game, 2s idle.
-            int delayMs = _telemetryMode == "zero_impact" ? 8000 : (gameRunning ? 5000 : 2000);
+            // Fast 2s cadence while in queue/menu or during an active inactivity countdown;
+            // Zero Impact stays 8s steady in-match, normal modes stay 5s in-match / 2s idle.
+            var snap = LatestSnapshot;
+            bool inQueueOrAlert = string.Equals(snap.MatchState, "menu_or_queue", StringComparison.OrdinalIgnoreCase)
+                || snap.InactivityKickEpoch.HasValue;
+            int delayMs = inQueueOrAlert
+                ? 2000
+                : (_telemetryMode == "zero_impact" ? 8000 : (gameRunning ? 5000 : 2000));
             try
             {
                 await Task.Delay(delayMs, _cts.Token);
@@ -379,6 +387,61 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                 if (!string.IsNullOrWhiteSpace(tsStr) && DateTime.TryParse(tsStr, out var dt))
                 {
                     next.LastVocalAtUtc = dt.ToUniversalTime();
+                }
+            }
+
+            if (root.TryGetProperty("inactivityCountdown", out var ic) && ic.ValueKind == JsonValueKind.Object)
+            {
+                if (GetBool(ic, "active") && ic.TryGetProperty("kickEpoch", out var ke) && ke.ValueKind == JsonValueKind.Number)
+                {
+                    long kickEpoch = ke.GetInt64();
+                    long nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    if (kickEpoch >= nowSec - 1)
+                    {
+                        next.InactivityKickEpoch = kickEpoch;
+                    }
+                }
+            }
+
+            if (root.TryGetProperty("queueAlert", out var qa) && qa.ValueKind == JsonValueKind.Object)
+            {
+                int seq = (int)GetDouble(qa, "seq");
+                if (seq > _lastQueueAlertSeq)
+                {
+                    _lastQueueAlertSeq = seq;
+                    string? createdRaw = GetNullableStr(qa, "createdAt");
+                    DateTime createdUtc = DateTime.UtcNow;
+                    bool fresh = true;
+                    if (!string.IsNullOrWhiteSpace(createdRaw) && DateTime.TryParse(createdRaw, out var parsedDt))
+                    {
+                        createdUtc = parsedDt.ToUniversalTime();
+                        // Ignore stale alerts emitted before desktop startup (> 20s old)
+                        fresh = (DateTime.UtcNow - createdUtc).TotalSeconds <= 20;
+                    }
+                    if (fresh)
+                    {
+                        int? remSec = qa.TryGetProperty("remainingSec", out var rsEl) && rsEl.ValueKind == JsonValueKind.Number
+                            ? rsEl.GetInt32()
+                            : null;
+                        long? kickEp = qa.TryGetProperty("kickEpoch", out var keEl) && keEl.ValueKind == JsonValueKind.Number
+                            ? keEl.GetInt64()
+                            : null;
+                        var alertPayload = new DesktopQueueAlertPayload(
+                            seq,
+                            GetStr(qa, "kind", "match_found"),
+                            GetNullableStr(qa, "game"),
+                            GetNullableStr(qa, "activeProcess"),
+                            GetStr(qa, "title", "ZeroFrame Alert"),
+                            GetStr(qa, "body", ""),
+                            GetBool(qa, "playChime", true),
+                            GetBool(qa, "urgentChime", false),
+                            GetBool(qa, "autoFocus", false),
+                            remSec,
+                            kickEp,
+                            createdUtc
+                        );
+                        try { QueueAlertReceived?.Invoke(alertPayload); } catch { }
+                    }
                 }
             }
 
