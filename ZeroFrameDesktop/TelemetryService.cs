@@ -440,6 +440,8 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                             GetStr(qa, "body", ""),
                             GetBool(qa, "playChime", true),
                             GetBool(qa, "urgentChime", false),
+                            GetNullableStr(qa, "chimeStyle"),
+                            GetBool(qa, "showToast", true),
                             GetBool(qa, "autoFocus", false),
                             remSec,
                             kickEp,

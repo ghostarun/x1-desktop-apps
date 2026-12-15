@@ -766,17 +766,17 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         {
             using var content = new StringContent("{\"reason\":\"hotkey_f8\"}", Encoding.UTF8, "application/json");
             var resp = await _http.PostAsync($"{BaseUrl}/api/capture/save-replay", content);
-            if (resp.IsSuccessStatusCode)
+            // On success, the controller emits structured clip_saved feedback honoring user chime/toast toggles.
+            // Only emit a direct fallback warning if the request failed!
+            if (!resp.IsSuccessStatusCode)
             {
-                ShowBalloon("ZeroFrame", "Replay clip saved (F8).");
-            }
-            else
-            {
+                QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
                 ShowBalloon("ZeroFrame", "OBS Replay Buffer not running — open Capture & Setup.");
             }
         }
         catch
         {
+            QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
             ShowBalloon("ZeroFrame", "Could not reach capture controller.");
         }
     }
@@ -787,10 +787,16 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         {
             using var content = new StringContent("{\"toggle\":true}", Encoding.UTF8, "application/json");
             var resp = await _http.PostAsync($"{BaseUrl}/api/capture/mode", content);
-            ShowBalloon("ZeroFrame", resp.IsSuccessStatusCode ? "Capture mode toggled (F9)." : "OBS not connected.");
+            // On success, the controller emits structured recording_started / recording_stopped feedback honoring chime/toast toggles.
+            if (!resp.IsSuccessStatusCode)
+            {
+                QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
+                ShowBalloon("ZeroFrame", "OBS not connected — cannot toggle recording.");
+            }
         }
         catch
         {
+            QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
             ShowBalloon("ZeroFrame", "Could not reach capture controller.");
         }
     }
@@ -853,9 +859,11 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         {
             using var content = new StringContent("{\"label\":\"F10 Bookmark\"}", Encoding.UTF8, "application/json");
             var resp = await _http.PostAsync($"{BaseUrl}/api/capture/bookmark", content);
-            if (resp.IsSuccessStatusCode)
+            // On success, the controller emits structured clip_saved feedback honoring user chime/toast toggles.
+            if (!resp.IsSuccessStatusCode)
             {
-                ShowBalloon("ZeroFrame", "Bookmark dropped (F10).");
+                QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
+                ShowBalloon("ZeroFrame", "Bookmark failed — check ZeroFrame controller.");
             }
         }
         catch
@@ -995,13 +1003,16 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         {
             if (alert.PlayChime)
             {
-                QueueAlertDesktopActions.PlayLocalChimeAsync(alert.UrgentChime);
+                QueueAlertDesktopActions.PlayLocalChimeAsync(alert.UrgentChime, alert.ChimeStyle);
             }
             if (alert.AutoFocus && !string.IsNullOrWhiteSpace(alert.ActiveProcess))
             {
                 QueueAlertDesktopActions.TryAutoFocusGameWindow(alert.ActiveProcess);
             }
-            ShowBalloon(alert.Title, alert.Body);
+            if (alert.ShowToast)
+            {
+                ShowBalloon(alert.Title, alert.Body);
+            }
         }
         catch
         {

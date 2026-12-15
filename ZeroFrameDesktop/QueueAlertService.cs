@@ -13,6 +13,8 @@ internal sealed record DesktopQueueAlertPayload(
     string Body,
     bool PlayChime,
     bool UrgentChime,
+    string? ChimeStyle,
+    bool ShowToast,
     bool AutoFocus,
     int? RemainingSec,
     long? KickEpoch,
@@ -57,13 +59,22 @@ internal static class QueueAlertDesktopActions
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
 
-    public static void PlayLocalChimeAsync(bool urgent)
+    public static void PlayLocalChimeAsync(bool urgent, string? chimeStyle = null)
     {
         _ = Task.Run(() =>
         {
             try
             {
-                byte[] wav = urgent ? BuildUrgentInactivityChimeWav() : BuildMatchFoundChimeWav();
+                string style = (chimeStyle ?? (urgent ? "urgent" : "match_found")).Trim().ToLowerInvariant();
+                byte[] wav = style switch
+                {
+                    "rec_start" => BuildRecordingStartedChimeWav(),
+                    "rec_stop" => BuildRecordingStoppedChimeWav(),
+                    "clip_saved" => BuildClipSavedChimeWav(),
+                    "warning" => BuildCaptureWarningChimeWav(),
+                    "urgent" => BuildUrgentInactivityChimeWav(),
+                    _ => BuildMatchFoundChimeWav(),
+                };
                 using var ms = new MemoryStream(wav);
                 using var player = new SoundPlayer(ms);
                 player.PlaySync();
@@ -146,6 +157,38 @@ internal static class QueueAlertDesktopActions
             (587.33, 130, 35),  // D5
             (880.00, 240, 0),   // A5
         }, amplitude: 0.42);
+
+    // Subtle, non-jarring rising two-note ping confirming recording started mid-game (C5 -> G5)
+    private static byte[] BuildRecordingStartedChimeWav() =>
+        SynthesizeTonesWav(new (double FreqHz, int DurationMs, int GapMs)[]
+        {
+            (523.25, 70, 25),   // C5
+            (783.99, 115, 0),   // G5
+        }, amplitude: 0.28);
+
+    // Gentle falling two-note confirmation that recording stopped & saved (G5 -> C5)
+    private static byte[] BuildRecordingStoppedChimeWav() =>
+        SynthesizeTonesWav(new (double FreqHz, int DurationMs, int GapMs)[]
+        {
+            (783.99, 65, 25),   // G5
+            (523.25, 105, 0),   // C5
+        }, amplitude: 0.26);
+
+    // Crisp bright double-ping confirming F8 instant replay or F10 bookmark saved (E5 -> B5)
+    private static byte[] BuildClipSavedChimeWav() =>
+        SynthesizeTonesWav(new (double FreqHz, int DurationMs, int GapMs)[]
+        {
+            (659.25, 55, 22),   // E5
+            (987.77, 100, 0),   // B5
+        }, amplitude: 0.30);
+
+    // Low double-pulse warning if OBS disconnects or recording fails mid-game (E4 -> C4)
+    private static byte[] BuildCaptureWarningChimeWav() =>
+        SynthesizeTonesWav(new (double FreqHz, int DurationMs, int GapMs)[]
+        {
+            (329.63, 95, 35),   // E4
+            (261.63, 145, 0),   // C4
+        }, amplitude: 0.36);
 
     private static byte[] BuildUrgentInactivityChimeWav() =>
         SynthesizeTonesWav(new (double FreqHz, int DurationMs, int GapMs)[]
