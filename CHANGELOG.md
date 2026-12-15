@@ -12,6 +12,17 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 7.2.0] — 2026-12-15
+
+**Git tag:** `zeroframe-v7.2.0` · **Matching controller/studio release:** `zeroframe` `v7.2.0`
+
+### Fixed & Added
+- **Assembly Version Propagation (`Program.cs`, `ZeroFrame.csproj`):** Replaced hardcoded `ZEROFRAME_APP_VERSION = "6.8.0"` with live assembly version (`7.2.0`), resolving the infinite update loop.
+- **Controller Auto-Restart Watchdog & Graceful Quit (`Program.cs`):** Auto-restarts crashed `node.exe` with `1s→2s→5s→15s` backoff (max 5/10m) and tray notification; `QuitApp` requests loopback `POST /api/system/shutdown` before fallback kill.
+- **Mic Privacy Default & On-Disk Updater SHA-256 Re-Check (`Program.cs`):** `MicHypeEnabled` defaults OFF and opens WinMM mic device strictly while enabled AND a game is active; `launchInstaller` enforces trailing-separator `updates\` check and re-verifies SHA-256 before launch.
+
+---
+
 ## [ZeroFrameDesktop 7.1.1] — 2026-12-15
 
 **Git tag:** `zeroframe-v7.1.1` · **Matching controller/studio release:** `zeroframe` `v7.1.1`

@@ -86,14 +86,33 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     private readonly string _nodeExe;
     private readonly string? _ffmpegDir;
     private readonly JobObject _job = new();
+    private readonly object _backendLock = new();
+    private readonly Queue<DateTime> _restartHistoryUtc = new();
+    private static readonly int[] WatchdogBackoffMs = { 1000, 2000, 5000, 15000 };
+    private int _watchdogFailures;
     private Process? _backendProc;
     private ZeroFrameStudioForm? _studioForm;
     private bool _isQuitting;
 
+    private static string GetAppVersion()
+    {
+        var asm = typeof(ZeroFrameTrayContext).Assembly;
+        var infoVer = asm.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(infoVer))
+        {
+            int plusIdx = infoVer.IndexOf('+');
+            return (plusIdx > 0 ? infoVer[..plusIdx] : infoVer).Trim();
+        }
+        var v = asm.GetName().Version;
+        return v != null ? $"{v.Major}.{v.Minor}.{v.Build}" : "7.2.0";
+    }
+
     private sealed class DesktopPreferences
     {
         public bool GameBoostEnabled { get; set; } = false; // Opt-in on fresh installs (Friends Beta safe default)
-        public bool MicHypeEnabled { get; set; } = true;
+        public bool MicHypeEnabled { get; set; } = false;   // Opt-in OFF by default so Win11 mic privacy indicator stays off (B12)
     }
 
     public ZeroFrameTrayContext(bool startInTray, bool forceShowWidget = false)
@@ -225,12 +244,11 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         // Native Win32 global hotkeys stay alive even when WebView2 UI is completely disposed
         _hotkeyWindow = new HotkeyMessageWindow(OnGlobalHotkeyPressed);
 
-        // Native WinMM microphone vocal emotion detector (Laugh / Rage / Hype at <0.08% CPU, 0% GPU)
+        // Native WinMM microphone vocal emotion detector (only opens audio device when enabled AND game is active — B12)
         _micMonitor = new MicHypeMonitor((kind, peakDb, baselineDb, deltaDb, durationMs, burstCount, clipRatio, confidence) =>
             _ = SendMicHypeEventAsync(kind, peakDb, baselineDb, deltaDb, durationMs, burstCount, clipRatio, confidence)
         );
         _micMonitor.SetEnabled(_micHypeItem.Checked);
-        _micMonitor.Start();
 
         StartIpcListener();
         EnsureBackendStarted();
@@ -247,6 +265,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             () => _backendProc is { HasExited: false } p ? p.Id : null
         );
         _telemetry.QueueAlertReceived += alert => _uiSync.Post(_ => HandleQueueAlert(alert), null);
+        _telemetry.SnapshotUpdated += (_, gameRunning) => _micMonitor.SetGameActive(gameRunning);
 
         // Zero-GPU-tax native C# GDI+ 2nd-monitor telemetry widget (subscribes to TelemetryService; 0 work when hidden)
         _monitorWidget = new ZeroFrameMonitorWidget(
@@ -455,7 +474,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         psi.Environment["ZEROFRAME_PORT"] = Port.ToString();
         psi.Environment["ZEROFRAME_DB_PATH"] = dbPath;
         psi.Environment["ZEROFRAME_PORTABLE_ROOT"] = AppContext.BaseDirectory.TrimEnd('\\');
-        psi.Environment["ZEROFRAME_APP_VERSION"] = "6.8.0";
+        psi.Environment["ZEROFRAME_APP_VERSION"] = GetAppVersion();
         psi.Environment["ZEROFRAME_GAME_BOOST_ENABLED"] = _gameBoostItem.Checked ? "true" : "false";
         psi.Environment["SEED_DEMO"] = "false";
 
@@ -481,21 +500,78 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             psi.Environment["PATH"] = string.Join(";", pathParts) + (string.IsNullOrEmpty(existingPath) ? "" : ";" + existingPath);
         }
 
-        _backendProc = Process.Start(psi);
-        if (_backendProc != null)
+        lock (_backendLock)
         {
-            _backendProc.OutputDataReceived += (_, e) => AppendControllerLog("OUT", e.Data);
-            _backendProc.ErrorDataReceived += (_, e) => AppendControllerLog("ERR", e.Data);
-            _backendProc.BeginOutputReadLine();
-            _backendProc.BeginErrorReadLine();
-            _job.AssignProcess(_backendProc);
+            if (_backendProc != null && !_backendProc.HasExited) return;
+            var proc = Process.Start(psi);
+            _backendProc = proc;
+            if (proc != null)
+            {
+                proc.EnableRaisingEvents = true;
+                proc.OutputDataReceived += (_, e) => AppendControllerLog("OUT", e.Data);
+                proc.ErrorDataReceived += (_, e) => AppendControllerLog("ERR", e.Data);
+                proc.Exited += (_, _) => OnBackendProcessExited(proc);
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                _job.AssignProcess(proc);
+            }
         }
 
         for (int i = 0; i < 40; i++)
         {
-            if (IsBackendHealthySync()) break;
+            if (IsBackendHealthySync())
+            {
+                _watchdogFailures = 0;
+                break;
+            }
             Thread.Sleep(150);
         }
+    }
+
+    private void OnBackendProcessExited(Process exitedProc)
+    {
+        if (_isQuitting || _cts.IsCancellationRequested) return;
+        int exitCode = -1;
+        try { exitCode = exitedProc.ExitCode; } catch { }
+        AppendControllerLog("WATCHDOG", $"Controller exited unexpectedly (code={exitCode}). Scheduling recovery...");
+
+        int delayMs;
+        lock (_backendLock)
+        {
+            var cutoff = DateTime.UtcNow.AddMinutes(-10);
+            while (_restartHistoryUtc.Count > 0 && _restartHistoryUtc.Peek() < cutoff)
+            {
+                _restartHistoryUtc.Dequeue();
+            }
+            if (_restartHistoryUtc.Count >= 5)
+            {
+                AppendControllerLog("WATCHDOG", "Restart budget exhausted (5 restarts in 10 min). Waiting for user action.");
+                _uiSync.Post(_ => ShowBalloon("ZeroFrame Controller Stopped", "Controller crashed repeatedly. Export Diagnostics ZIP from the tray menu."), null);
+                return;
+            }
+            _restartHistoryUtc.Enqueue(DateTime.UtcNow);
+            int idx = Math.Min(_watchdogFailures, WatchdogBackoffMs.Length - 1);
+            delayMs = WatchdogBackoffMs[idx];
+            _watchdogFailures++;
+        }
+
+        _uiSync.Post(_ => ShowBalloon("ZeroFrame Auto-Recovering", $"Controller restarted after unexpected exit (backoff {delayMs / 1000}s)."), null);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delayMs, _cts.Token);
+                if (!_isQuitting && !_cts.IsCancellationRequested)
+                {
+                    EnsureBackendStarted();
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                AppendControllerLog("WATCHDOG", $"Restart attempt failed: {ex.Message}");
+            }
+        });
     }
 
     private static bool IsBackendHealthySync()
@@ -740,7 +816,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             {
                 generatedAt = DateTime.UtcNow.ToString("O"),
                 source = "desktop_offline_fallback",
-                appVersion = "6.8.0",
+                appVersion = GetAppVersion(),
                 os = Environment.OSVersion.VersionString,
                 arch = RuntimeInformation.OSArchitecture.ToString(),
                 controllerRunning = _backendProc is { HasExited: false },
@@ -889,12 +965,27 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             _studioForm.Dispose();
         }
 
+        // Ask controller to stop ZeroFrame-started OBS outputs and checkpoint SQLite WAL cleanly before killing (P2)
         try
         {
             if (_backendProc != null && !_backendProc.HasExited)
             {
-                _backendProc.Kill(true);
-                _backendProc.WaitForExit(1500);
+                try
+                {
+                    using var shutdownHttp = new HttpClient { Timeout = TimeSpan.FromMilliseconds(1500) };
+                    using var empty = new StringContent("{}", Encoding.UTF8, "application/json");
+                    shutdownHttp.PostAsync($"{BaseUrl}/api/system/shutdown", empty).GetAwaiter().GetResult();
+                    _backendProc.WaitForExit(2000);
+                }
+                catch
+                {
+                    // fall back to forced kill below
+                }
+                if (!_backendProc.HasExited)
+                {
+                    _backendProc.Kill(true);
+                    _backendProc.WaitForExit(1500);
+                }
             }
         }
         catch
@@ -1093,17 +1184,26 @@ internal sealed class ZeroFrameStudioForm : Form
             }
             else if (type == "launchInstaller" && root.TryGetProperty("path", out var instProp) && instProp.GetString() is { Length: > 0 } instPath)
             {
-                string expectedDir = Path.Combine(
+                string expectedDir = Path.GetFullPath(Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "ZeroFrame",
                     "updates"
-                );
+                )).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 string fullInst = Path.GetFullPath(instPath);
+                string? expectedSha = root.TryGetProperty("sha256", out var shaProp) ? shaProp.GetString()?.Trim().ToLowerInvariant() : null;
                 if (File.Exists(fullInst) &&
                     fullInst.StartsWith(expectedDir, StringComparison.OrdinalIgnoreCase) &&
-                    fullInst.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    fullInst.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrEmpty(expectedSha) &&
+                    expectedSha.Length == 64)
                 {
-                    Process.Start(new ProcessStartInfo(fullInst) { UseShellExecute = true });
+                    // Re-verify SHA-256 on disk right before launching (B8)
+                    using var fs = File.OpenRead(fullInst);
+                    string actualSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fs)).ToLowerInvariant();
+                    if (string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Process.Start(new ProcessStartInfo(fullInst) { UseShellExecute = true });
+                    }
                 }
             }
             else if (type == "pickVideoFile")
@@ -1170,8 +1270,11 @@ internal sealed class MicHypeMonitor : IDisposable
     private int _ringIdx;
     private int _ringCount;
     private int _quietBridgeFrames;
+    private readonly object _deviceLock = new();
     private DateTime _lastFiredUtc = DateTime.MinValue;
-    private volatile bool _enabled = true;
+    private volatile bool _enabled = false;
+    private volatile bool _gameActive = false;
+    private volatile bool _running = false;
     private volatile bool _disposed;
 
     private const uint CallbackEvent = 0x00050000;
@@ -1187,76 +1290,147 @@ internal sealed class MicHypeMonitor : IDisposable
         _onVocalEvent = onVocalEvent;
     }
 
-    public void SetEnabled(bool enabled) => _enabled = enabled;
+    public void SetEnabled(bool enabled)
+    {
+        _enabled = enabled;
+        SyncDeviceState();
+    }
+
+    public void SetGameActive(bool gameActive)
+    {
+        _gameActive = gameActive;
+        SyncDeviceState();
+    }
+
+    private void SyncDeviceState()
+    {
+        if (_disposed) return;
+        bool shouldRun = _enabled && _gameActive;
+        if (shouldRun && !_running)
+        {
+            Start();
+        }
+        else if (!shouldRun && _running)
+        {
+            Stop();
+        }
+    }
 
     public void Start()
     {
-        try
+        lock (_deviceLock)
         {
-            var fmt = new NativeMethods.WAVEFORMATEX
+            if (_disposed || _running || _hWaveIn != IntPtr.Zero) return;
+            try
             {
-                wFormatTag = 1, // PCM
-                nChannels = 1,
-                nSamplesPerSec = SampleRate,
-                wBitsPerSample = 16,
-                nBlockAlign = 2,
-                nAvgBytesPerSec = SampleRate * 2,
-                cbSize = 0
-            };
-
-            // Use CALLBACK_EVENT + dedicated worker thread (WinMM forbids calling waveInAddBuffer inside CALLBACK_FUNCTION!)
-            _waveEvent = new AutoResetEvent(false);
-            IntPtr eventHandle = _waveEvent.SafeWaitHandle.DangerousGetHandle();
-            uint res = NativeMethods.waveInOpenEvent(out _hWaveIn, uint.MaxValue, ref fmt, eventHandle, IntPtr.Zero, CallbackEvent);
-            if (res != 0 || _hWaveIn == IntPtr.Zero)
-            {
-                _waveEvent.Dispose();
-                _waveEvent = null;
-                return;
-            }
-
-            int headerSize = Marshal.SizeOf<NativeMethods.WAVEHDR>();
-            for (int i = 0; i < BufferCount; i++)
-            {
-                byte[] pcm = new byte[SamplesPerChunk * 2];
-                var dataHandle = GCHandle.Alloc(pcm, GCHandleType.Pinned);
-                var hdr = new NativeMethods.WAVEHDR
+                var fmt = new NativeMethods.WAVEFORMATEX
                 {
-                    lpData = dataHandle.AddrOfPinnedObject(),
-                    dwBufferLength = (uint)pcm.Length
+                    wFormatTag = 1, // PCM
+                    nChannels = 1,
+                    nSamplesPerSec = SampleRate,
+                    wBitsPerSample = 16,
+                    nBlockAlign = 2,
+                    nAvgBytesPerSec = SampleRate * 2,
+                    cbSize = 0
                 };
-                var hdrHandle = GCHandle.Alloc(hdr, GCHandleType.Pinned);
-                NativeMethods.waveInPrepareHeader(_hWaveIn, hdrHandle.AddrOfPinnedObject(), (uint)headerSize);
-                NativeMethods.waveInAddBuffer(_hWaveIn, hdrHandle.AddrOfPinnedObject(), (uint)headerSize);
-                _buffers.Add((hdrHandle, dataHandle));
-            }
 
-            _workerThread = new Thread(RunAudioLoop)
+                // Use CALLBACK_EVENT + dedicated worker thread (WinMM forbids calling waveInAddBuffer inside CALLBACK_FUNCTION!)
+                _waveEvent = new AutoResetEvent(false);
+                IntPtr eventHandle = _waveEvent.SafeWaitHandle.DangerousGetHandle();
+                uint res = NativeMethods.waveInOpenEvent(out _hWaveIn, uint.MaxValue, ref fmt, eventHandle, IntPtr.Zero, CallbackEvent);
+                if (res != 0 || _hWaveIn == IntPtr.Zero)
+                {
+                    _waveEvent.Dispose();
+                    _waveEvent = null;
+                    return;
+                }
+
+                int headerSize = Marshal.SizeOf<NativeMethods.WAVEHDR>();
+                for (int i = 0; i < BufferCount; i++)
+                {
+                    byte[] pcm = new byte[SamplesPerChunk * 2];
+                    var dataHandle = GCHandle.Alloc(pcm, GCHandleType.Pinned);
+                    var hdr = new NativeMethods.WAVEHDR
+                    {
+                        lpData = dataHandle.AddrOfPinnedObject(),
+                        dwBufferLength = (uint)pcm.Length
+                    };
+                    var hdrHandle = GCHandle.Alloc(hdr, GCHandleType.Pinned);
+                    NativeMethods.waveInPrepareHeader(_hWaveIn, hdrHandle.AddrOfPinnedObject(), (uint)headerSize);
+                    NativeMethods.waveInAddBuffer(_hWaveIn, hdrHandle.AddrOfPinnedObject(), (uint)headerSize);
+                    _buffers.Add((hdrHandle, dataHandle));
+                }
+
+                _running = true;
+                _workerThread = new Thread(RunAudioLoop)
+                {
+                    IsBackground = true,
+                    Name = "ZeroFrameMicHype",
+                    Priority = ThreadPriority.BelowNormal
+                };
+                _workerThread.Start();
+                NativeMethods.waveInStart(_hWaveIn);
+            }
+            catch
             {
-                IsBackground = true,
-                Name = "ZeroFrameMicHype",
-                Priority = ThreadPriority.BelowNormal
-            };
-            _workerThread.Start();
-            NativeMethods.waveInStart(_hWaveIn);
+                StopLocked();
+            }
         }
-        catch
+    }
+
+    public void Stop()
+    {
+        lock (_deviceLock)
         {
-            // Non-fatal if no microphone is plugged in
+            StopLocked();
         }
+    }
+
+    private void StopLocked()
+    {
+        _running = false;
+        try { _waveEvent?.Set(); } catch { }
+        try { _workerThread?.Join(500); } catch { }
+        _workerThread = null;
+        if (_hWaveIn != IntPtr.Zero)
+        {
+            try
+            {
+                NativeMethods.waveInReset(_hWaveIn);
+                int headerSize = Marshal.SizeOf<NativeMethods.WAVEHDR>();
+                foreach (var (hdrHandle, _) in _buffers)
+                {
+                    NativeMethods.waveInUnprepareHeader(_hWaveIn, hdrHandle.AddrOfPinnedObject(), (uint)headerSize);
+                }
+                NativeMethods.waveInClose(_hWaveIn);
+            }
+            catch
+            {
+                // ignore
+            }
+            _hWaveIn = IntPtr.Zero;
+        }
+        _waveEvent?.Dispose();
+        _waveEvent = null;
+        foreach (var (hdrHandle, dataHandle) in _buffers)
+        {
+            if (hdrHandle.IsAllocated) hdrHandle.Free();
+            if (dataHandle.IsAllocated) dataHandle.Free();
+        }
+        _buffers.Clear();
     }
 
     private void RunAudioLoop()
     {
         int headerSize = Marshal.SizeOf<NativeMethods.WAVEHDR>();
-        while (!_disposed && _waveEvent != null)
+        while (!_disposed && _running && _waveEvent != null)
         {
             if (!_waveEvent.WaitOne(250)) continue;
-            if (_disposed || _hWaveIn == IntPtr.Zero) break;
+            if (_disposed || !_running || _hWaveIn == IntPtr.Zero) break;
 
             for (int b = 0; b < _buffers.Count; b++)
             {
-                if (_disposed || _hWaveIn == IntPtr.Zero) break;
+                if (_disposed || !_running || _hWaveIn == IntPtr.Zero) break;
                 IntPtr hdrPtr = _buffers[b].HeaderHandle.AddrOfPinnedObject();
                 try
                 {
@@ -1488,34 +1662,7 @@ internal sealed class MicHypeMonitor : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        try { _waveEvent?.Set(); } catch { }
-        try { _workerThread?.Join(500); } catch { }
-        if (_hWaveIn != IntPtr.Zero)
-        {
-            try
-            {
-                NativeMethods.waveInReset(_hWaveIn);
-                int headerSize = Marshal.SizeOf<NativeMethods.WAVEHDR>();
-                foreach (var (hdrHandle, _) in _buffers)
-                {
-                    NativeMethods.waveInUnprepareHeader(_hWaveIn, hdrHandle.AddrOfPinnedObject(), (uint)headerSize);
-                }
-                NativeMethods.waveInClose(_hWaveIn);
-            }
-            catch
-            {
-                // ignore
-            }
-            _hWaveIn = IntPtr.Zero;
-        }
-        _waveEvent?.Dispose();
-        _waveEvent = null;
-        foreach (var (hdrHandle, dataHandle) in _buffers)
-        {
-            if (hdrHandle.IsAllocated) hdrHandle.Free();
-            if (dataHandle.IsAllocated) dataHandle.Free();
-        }
-        _buffers.Clear();
+        Stop();
     }
 }
 
