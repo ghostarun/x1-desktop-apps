@@ -516,29 +516,71 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
 
         lock (_backendLock)
         {
-            if (_backendProc != null && !_backendProc.HasExited) return;
-            var proc = Process.Start(psi);
-            _backendProc = proc;
-            if (proc != null)
+            if (_backendProc == null || _backendProc.HasExited)
             {
-                proc.EnableRaisingEvents = true;
-                proc.OutputDataReceived += (_, e) => AppendControllerLog("OUT", e.Data);
-                proc.ErrorDataReceived += (_, e) => AppendControllerLog("ERR", e.Data);
-                proc.Exited += (_, _) => OnBackendProcessExited(proc);
-                proc.BeginOutputReadLine();
-                proc.BeginErrorReadLine();
-                _job.AssignProcess(proc);
+                var proc = Process.Start(psi);
+                _backendProc = proc;
+                if (proc != null)
+                {
+                    proc.EnableRaisingEvents = true;
+                    proc.OutputDataReceived += (_, e) => AppendControllerLog("OUT", e.Data);
+                    proc.ErrorDataReceived += (_, e) => AppendControllerLog("ERR", e.Data);
+                    proc.Exited += (_, _) => OnBackendProcessExited(proc);
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    _job.AssignProcess(proc);
+                }
             }
         }
 
-        for (int i = 0; i < 40; i++)
+        // Wait up to ~12s (handles cold Windows Defender first-run scans on friend PCs)
+        for (int i = 0; i < 60; i++)
         {
             if (IsBackendHealthySync())
             {
                 _watchdogFailures = 0;
                 break;
             }
-            Thread.Sleep(150);
+            if (_backendProc is { HasExited: true }) break;
+            Thread.Sleep(200);
+        }
+    }
+
+    private async Task<bool> WaitForBackendReadyAsync(int maxWaitMs = 15000, CancellationToken ct = default)
+    {
+        if (await IsBackendHealthyAsync(ct)) return true;
+        _ = Task.Run(() => EnsureBackendStarted(), ct);
+
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < maxWaitMs && !ct.IsCancellationRequested && !_isQuitting)
+        {
+            if (await IsBackendHealthyAsync(ct))
+            {
+                _watchdogFailures = 0;
+                return true;
+            }
+            try
+            {
+                await Task.Delay(200, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+        return await IsBackendHealthyAsync(ct);
+    }
+
+    private async Task<bool> IsBackendHealthyAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            using var resp = await HealthHttp.GetAsync($"{BaseUrl}/api/health", ct);
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -678,7 +720,9 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     private void OpenStudioWindow()
     {
         if (_isQuitting) return;
-        EnsureBackendStarted();
+        // Kick off backend start asynchronously without freezing the UI thread; ZeroFrameStudioForm shows
+        // an instant OLED splash and auto-navigates the exact millisecond /api/health responds 200 OK.
+        _ = Task.Run(() => EnsureBackendStarted());
 
         if (_studioForm == null || _studioForm.IsDisposed)
         {
@@ -686,12 +730,18 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
                 BaseUrl,
                 Path.Combine(_appDataDir, "WebView2"),
                 _appIcon,
-                () => _monitorWidget.ReloadPreferencesFromDisk()
+                () => _monitorWidget.ReloadPreferencesFromDisk(),
+                ct => WaitForBackendReadyAsync(15000, ct),
+                _controllerLogPath
             );
             _studioForm.FormClosed += (_, _) =>
             {
                 _studioForm = null;
             };
+        }
+        else
+        {
+            _studioForm.RetryIfNotLoaded();
         }
 
         if (!_studioForm.Visible) _studioForm.Show();
@@ -1091,14 +1141,27 @@ internal sealed class ZeroFrameStudioForm : Form
     private readonly string _url;
     private readonly string _userDataFolder;
     private readonly Action? _onWidgetPrefsUpdated;
+    private readonly Func<CancellationToken, Task<bool>>? _waitForBackendReady;
+    private readonly string? _controllerLogPath;
+    private readonly CancellationTokenSource _formCts = new();
     private readonly Icon _smallIcon;
     private readonly Icon _bigIcon;
+    private bool _webViewInitialized;
+    private bool _loadedLiveApp;
 
-    public ZeroFrameStudioForm(string url, string userDataFolder, Icon icon, Action? onWidgetPrefsUpdated = null)
+    public ZeroFrameStudioForm(
+        string url,
+        string userDataFolder,
+        Icon icon,
+        Action? onWidgetPrefsUpdated = null,
+        Func<CancellationToken, Task<bool>>? waitForBackendReady = null,
+        string? controllerLogPath = null)
     {
         _url = url;
         _userDataFolder = userDataFolder;
         _onWidgetPrefsUpdated = onWidgetPrefsUpdated;
+        _waitForBackendReady = waitForBackendReady;
+        _controllerLogPath = controllerLogPath;
         _smallIcon = ZeroFrameTrayContext.CreateZeroFrameIcon(16);
         _bigIcon = ZeroFrameTrayContext.CreateZeroFrameIcon(48);
 
@@ -1110,7 +1173,7 @@ internal sealed class ZeroFrameStudioForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(0, 0, 0);
 
-        _webView = new WebView2 { Dock = DockStyle.Fill };
+        _webView = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.Black };
         Controls.Add(_webView);
 
         HandleCreated += (_, _) =>
@@ -1122,6 +1185,8 @@ internal sealed class ZeroFrameStudioForm : Form
         };
         FormClosed += (_, _) =>
         {
+            _formCts.Cancel();
+            _formCts.Dispose();
             _smallIcon.Dispose();
             _bigIcon.Dispose();
         };
@@ -1134,6 +1199,68 @@ internal sealed class ZeroFrameStudioForm : Form
             }
         };
         Load += async (_, _) => await InitWebViewAsync();
+    }
+
+    public void RetryIfNotLoaded()
+    {
+        if (_webViewInitialized && !_loadedLiveApp && !IsDisposed)
+        {
+            _ = WaitAndNavigateAsync();
+        }
+    }
+
+    private string BuildSplashHtml(bool failed)
+    {
+        string safeLog = WebUtility.HtmlEncode(_controllerLogPath ?? "%LOCALAPPDATA%\\ZeroFrame\\logs\\controller.log");
+        string safeUrl = WebUtility.HtmlEncode(_url);
+        if (!failed)
+        {
+            return """
+                <!doctype html>
+                <html><body style="margin:0;height:100vh;background:#000;color:#e6e8ec;font-family:'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;">
+                  <div style="width:28px;height:28px;border:3px solid rgba(255,146,97,0.22);border-top-color:#ff9261;border-radius:50%;animation:s 0.8s linear infinite;"></div>
+                  <div style="font-size:15px;font-weight:600;letter-spacing:0.3px;">Starting ZeroFrame…</div>
+                  <div style="font-size:12px;color:#8a9099;">Launching local capture controller</div>
+                  <style>@keyframes s{to{transform:rotate(360deg)}}</style>
+                </body></html>
+                """;
+        }
+        return $$"""
+            <!doctype html>
+            <html><body style="margin:0;height:100vh;background:#000;color:#e6e8ec;font-family:'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;padding:24px;text-align:center;">
+              <div style="font-size:16px;font-weight:700;color:#ff9261;">ZeroFrame Controller Didn't Respond Yet</div>
+              <div style="font-size:12.5px;color:#9aa1ab;max-width:460px;line-height:1.5;">
+                First launch can take a few extra seconds while Windows Defender scans the local server.<br/>
+                Check <code style="color:#d6dbe2;">{{safeLog}}</code> if this keeps happening.
+              </div>
+              <button onclick="window.location.href='{{safeUrl}}'" style="margin-top:6px;padding:8px 18px;border-radius:8px;border:none;background:#ff9261;color:#0b0c0e;font-weight:700;cursor:pointer;font-size:13px;">
+                Retry Connection
+              </button>
+            </body></html>
+            """;
+    }
+
+    private async Task WaitAndNavigateAsync()
+    {
+        if (IsDisposed || _webView.CoreWebView2 == null) return;
+        _webView.CoreWebView2.NavigateToString(BuildSplashHtml(failed: false));
+
+        bool ready = true;
+        if (_waitForBackendReady != null)
+        {
+            ready = await _waitForBackendReady(_formCts.Token);
+        }
+
+        if (IsDisposed || _formCts.IsCancellationRequested || _webView.CoreWebView2 == null) return;
+        if (ready)
+        {
+            _loadedLiveApp = true;
+            _webView.CoreWebView2.Navigate(_url);
+        }
+        else
+        {
+            _webView.CoreWebView2.NavigateToString(BuildSplashHtml(failed: true));
+        }
     }
 
     private async Task InitWebViewAsync()
@@ -1150,6 +1277,7 @@ internal sealed class ZeroFrameStudioForm : Form
             Directory.CreateDirectory(_userDataFolder);
             var env = await CoreWebView2Environment.CreateAsync(null, _userDataFolder);
             await _webView.EnsureCoreWebView2Async(env);
+            _webViewInitialized = true;
 
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
             _webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
@@ -1160,7 +1288,8 @@ internal sealed class ZeroFrameStudioForm : Form
             {
                 if (!string.IsNullOrEmpty(e.Uri) &&
                     !e.Uri.StartsWith(allowedOrigin, StringComparison.OrdinalIgnoreCase) &&
-                    !e.Uri.Equals("about:blank", StringComparison.OrdinalIgnoreCase))
+                    !e.Uri.Equals("about:blank", StringComparison.OrdinalIgnoreCase) &&
+                    !e.Uri.StartsWith("data:text/html", StringComparison.OrdinalIgnoreCase))
                 {
                     e.Cancel = true;
                 }
@@ -1174,7 +1303,7 @@ internal sealed class ZeroFrameStudioForm : Form
                 }
             };
 
-            _webView.CoreWebView2.Navigate(_url);
+            await WaitAndNavigateAsync();
         }
         catch (WebView2RuntimeNotFoundException)
         {
@@ -1241,7 +1370,10 @@ internal sealed class ZeroFrameStudioForm : Form
                     extUrl.StartsWith("https://www.guru3d.com/", StringComparison.OrdinalIgnoreCase) ||
                     extUrl.StartsWith("https://www.msi.com/", StringComparison.OrdinalIgnoreCase) ||
                     extUrl.StartsWith("https://github.com/ghostarun/zeroframe-releases", StringComparison.OrdinalIgnoreCase) ||
-                    extUrl.StartsWith("https://ntfy.sh/", StringComparison.OrdinalIgnoreCase);
+                    extUrl.StartsWith("https://ntfy.sh/", StringComparison.OrdinalIgnoreCase) ||
+                    extUrl.StartsWith("https://play.google.com/store/apps/details?id=io.heckel.ntfy", StringComparison.OrdinalIgnoreCase) ||
+                    extUrl.StartsWith("https://apps.apple.com/app/ntfy/", StringComparison.OrdinalIgnoreCase) ||
+                    extUrl.StartsWith("https://support.discord.com/hc/en-us/articles/", StringComparison.OrdinalIgnoreCase);
                 if (allowed)
                 {
                     Process.Start(new ProcessStartInfo(extUrl) { UseShellExecute = true });

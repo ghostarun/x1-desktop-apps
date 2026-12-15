@@ -4,7 +4,7 @@
 ; Clean uninstaller strictly preserves clips & SQLite DB in %LOCALAPPDATA%\ZeroFrame and Videos\ZeroFrame.
 
 #ifndef AppVersion
-  #define AppVersion "7.4.1"
+  #define AppVersion "7.4.2"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\release\ZeroFrame-Stage"
@@ -53,10 +53,10 @@ Type: filesandordirs; Name: "{app}\runtime"
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\ZeroFrame"; Filename: "{app}\ZeroFrame.exe"; IconFilename: "{app}\ZeroFrame.ico"
+Name: "{group}\ZeroFrame"; Filename: "{app}\ZeroFrame.exe"; WorkingDir: "{app}"; IconFilename: "{app}\ZeroFrame.ico"
 Name: "{group}\Friends Beta Setup Guide"; Filename: "{app}\FRIENDS-BETA-SETUP.md"
 Name: "{group}\Uninstall ZeroFrame"; Filename: "{uninstallexe}"
-Name: "{userdesktop}\ZeroFrame"; Filename: "{app}\ZeroFrame.exe"; IconFilename: "{app}\ZeroFrame.ico"; Tasks: desktopicon
+Name: "{userdesktop}\ZeroFrame"; Filename: "{app}\ZeroFrame.exe"; WorkingDir: "{app}"; IconFilename: "{app}\ZeroFrame.ico"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ZeroFrame"; ValueData: """{app}\ZeroFrame.exe"" --tray"; Flags: uninsdeletevalue; Tasks: autostart

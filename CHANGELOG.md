@@ -12,6 +12,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 7.4.2] — 2026-12-16
+
+**Git tag:** `zeroframe-v7.4.2` · **Matching controller/studio release:** `zeroframe` `v7.4.2`
+
+### Fixed
+- **P0 Desktop Cold-Launch Race (`Program.cs`, `ZeroFrame-Setup.iss`):** Fixed startup race where launching `ZeroFrame.exe` from the Desktop icon opened WebView2 before the async `node.exe` controller bound port `4410` (`ERR_CONNECTION_REFUSED`). `ZeroFrameStudioForm` now opens immediately with an OLED **"Starting ZeroFrame…"** splash, awaits `/api/health` asynchronously (up to 15s for cold Windows Defender scans), auto-navigates the exact millisecond the server is live, and retries cleanly on re-activation; added explicit `WorkingDir: "{app}"` on shortcuts.
+
+---
+
 ## [ZeroFrameDesktop 7.4.1] — 2026-12-15
 
 **Git tag:** `zeroframe-v7.4.1` · **Matching controller/studio release:** `zeroframe` `v7.4.1`
