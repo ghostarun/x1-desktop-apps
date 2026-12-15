@@ -237,6 +237,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     public event Action<DesktopQueueAlertPayload>? QueueAlertReceived;
 
     public string TelemetryMode => _telemetryMode;
+    public string BaseUrl => _baseUrl;
 
     public void SetTelemetryMode(string? mode)
     {

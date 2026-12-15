@@ -4,7 +4,7 @@
 ; Clean uninstaller strictly preserves clips & SQLite DB in %LOCALAPPDATA%\ZeroFrame and Videos\ZeroFrame.
 
 #ifndef AppVersion
-  #define AppVersion "7.4.0"
+  #define AppVersion "7.4.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\release\ZeroFrame-Stage"
@@ -97,15 +97,20 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExistingExe: String;
+  MS, LS: Cardinal;
   ResultCode: Integer;
 begin
   Result := '';
   ExistingExe := ExpandConstant('{app}\ZeroFrame.exe');
   if FileExists(ExistingExe) then
   begin
-    // Ask any running ZeroFrame tray instance to shut down OBS/SQLite cleanly via IPC QUIT pipe before copying (B13)
-    Exec(ExistingExe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(800);
+    // P0 fix (v7.4.1): ONLY send --quit if the already-installed ZeroFrame.exe is >= v7.4.0!
+    // Older builds (<= v7.3.0) do not recognize --quit and would launch the full app & hang PrepareToInstall.
+    if GetVersionNumbers(ExistingExe, MS, LS) and (MS >= $00070004) then
+    begin
+      Exec(ExistingExe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Sleep(800);
+    end;
   end;
 end;
 

@@ -1305,7 +1305,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
                 ? $"{{\"ntfyEnabled\":{(nextNtfy ? "true" : "false")}}}"
                 : $"{{\"discordEnabled\":{(nextDiscord ? "true" : "false")}}}";
             using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-            await WidgetHttp.PostAsync("http://127.0.0.1:4410/api/alerts/channels", content);
+            await WidgetHttp.PostAsync($"{_telemetry.BaseUrl}/api/alerts/channels", content);
         }
         catch
         {

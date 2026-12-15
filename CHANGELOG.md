@@ -12,6 +12,16 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 7.4.1] — 2026-12-15
+
+**Git tag:** `zeroframe-v7.4.1` · **Matching controller/studio release:** `zeroframe` `v7.4.1`
+
+### Fixed
+- **Version-Gated Installer Upgrade (`ZeroFrame-Setup.iss`):** `PrepareToInstall` now checks `GetVersionNumbers >= 7.4.0` before invoking `ZeroFrame.exe --quit`, preventing installer hangs for friends upgrading from `v6.9.2` / `v7.1.1` / `v7.3.0`.
+- **Dynamic Port Consistency (`TelemetryService.cs`, `MonitorWidget.cs`, `Program.cs`):** Replaced final two hardcoded `:4410` URLs with dynamic `BaseUrl` / local origin.
+
+---
+
 ## [ZeroFrameDesktop 7.4.0] — 2026-12-15
 
 **Git tag:** `zeroframe-v7.4.0` · **Matching controller/studio release:** `zeroframe` `v7.4.0`

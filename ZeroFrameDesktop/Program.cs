@@ -1234,8 +1234,9 @@ internal sealed class ZeroFrameStudioForm : Form
             }
             else if (type == "openExternalUrl" && root.TryGetProperty("url", out var uProp) && uProp.GetString() is { Length: > 0 } extUrl)
             {
+                string localOrigin = new Uri(_url).GetLeftPart(UriPartial.Authority);
                 bool allowed =
-                    extUrl.StartsWith("http://127.0.0.1:4410", StringComparison.OrdinalIgnoreCase) ||
+                    extUrl.StartsWith(localOrigin, StringComparison.OrdinalIgnoreCase) ||
                     extUrl.StartsWith("https://obsproject.com/", StringComparison.OrdinalIgnoreCase) ||
                     extUrl.StartsWith("https://www.guru3d.com/", StringComparison.OrdinalIgnoreCase) ||
                     extUrl.StartsWith("https://www.msi.com/", StringComparison.OrdinalIgnoreCase) ||
