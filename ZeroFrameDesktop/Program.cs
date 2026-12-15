@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.IO.Compression;
 using System.IO.Pipes;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -23,6 +25,13 @@ internal static class Program
     {
         bool startInTray = args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
         bool showWidgetOnly = args.Any(a => a.Equals("--show-widget", StringComparison.OrdinalIgnoreCase));
+        bool requestQuit = args.Any(a => a.Equals("--quit", StringComparison.OrdinalIgnoreCase));
+
+        if (requestQuit)
+        {
+            SignalExistingInstance("QUIT");
+            return;
+        }
 
         using var mutex = new Mutex(true, MutexName, out bool createdNew);
         if (!createdNew)
@@ -57,8 +66,10 @@ internal static class Program
 
 internal sealed class ZeroFrameTrayContext : ApplicationContext
 {
-    private const int Port = 4410;
-    private const string BaseUrl = "http://127.0.0.1:4410";
+    private const int DefaultPort = 4410;
+    private readonly int Port;
+    private readonly string BaseUrl;
+    private static readonly HttpClient HealthHttp = new() { Timeout = TimeSpan.FromMilliseconds(450) };
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "ZeroFrame";
 
@@ -127,6 +138,8 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         _controllerLogPath = Path.Combine(_appDataDir, "logs", "controller.log");
 
         var desktopPrefs = LoadDesktopPreferences(_desktopPrefsPath);
+        Port = ResolveLoopbackPort(DefaultPort);
+        BaseUrl = $"http://127.0.0.1:{Port}";
         var cfg = LoadLaunchConfig();
         _serverEntry = cfg.ServerEntry;
         _nodeExe = cfg.NodeExe;
@@ -242,7 +255,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         };
 
         // Native Win32 global hotkeys stay alive even when WebView2 UI is completely disposed
-        _hotkeyWindow = new HotkeyMessageWindow(OnGlobalHotkeyPressed);
+        _hotkeyWindow = new HotkeyMessageWindow(OnGlobalHotkeyPressed, msg => AppendControllerLog("HOTKEY", msg));
 
         // Native WinMM microphone vocal emotion detector (only opens audio device when enabled AND game is active — B12)
         _micMonitor = new MicHypeMonitor((kind, peakDb, baselineDb, deltaDb, durationMs, burstCount, clipRatio, confidence) =>
@@ -251,7 +264,8 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         _micMonitor.SetEnabled(_micHypeItem.Checked);
 
         StartIpcListener();
-        EnsureBackendStarted();
+        // Start backend asynchronously so tray UI never freezes at startup
+        _ = Task.Run(() => EnsureBackendStarted());
 
         // Single shared RTSS reader + decoupled background PerfLogger + safe reversible Game Boost + persistent TelemetryService
         _rtssReader = new SharedRtssReader();
@@ -574,12 +588,39 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         });
     }
 
-    private static bool IsBackendHealthySync()
+    private static int ResolveLoopbackPort(int preferred)
+    {
+        // Reuse preferred port if our controller is already healthy there
+        try
+        {
+            var resp = HealthHttp.GetAsync($"http://127.0.0.1:{preferred}/api/health").GetAwaiter().GetResult();
+            if (resp.IsSuccessStatusCode) return preferred;
+        }
+        catch { }
+
+        // Otherwise find first bindable loopback port starting at 4410 (handles Hyper-V/WSL excluded port ranges)
+        for (int candidate = preferred; candidate <= preferred + 15; candidate++)
+        {
+            try
+            {
+                using var probe = new TcpListener(IPAddress.Loopback, candidate);
+                probe.Start();
+                probe.Stop();
+                return candidate;
+            }
+            catch
+            {
+                // Port reserved or busy; try next
+            }
+        }
+        return preferred;
+    }
+
+    private bool IsBackendHealthySync()
     {
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(450) };
-            var resp = http.GetAsync($"{BaseUrl}/api/health").GetAwaiter().GetResult();
+            var resp = HealthHttp.GetAsync($"{BaseUrl}/api/health").GetAwaiter().GetResult();
             return resp.IsSuccessStatusCode;
         }
         catch
@@ -613,6 +654,11 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
                     else if (cmd == "SHOW_WIDGET")
                     {
                         _uiSync.Post(_ => _monitorWidget.ShowWidget(), null);
+                    }
+                    else if (cmd == "QUIT")
+                    {
+                        _uiSync.Post(_ => QuitApp(), null);
+                        break;
                     }
                 }
                 catch (OperationCanceledException)
@@ -1108,7 +1154,25 @@ internal sealed class ZeroFrameStudioForm : Form
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
             _webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
-            _webView.CoreWebView2.WebMessageReceived += (_, e) => HandleWebMessage(e.WebMessageAsJson);
+
+            string allowedOrigin = new Uri(_url).GetLeftPart(UriPartial.Authority);
+            _webView.CoreWebView2.NavigationStarting += (_, e) =>
+            {
+                if (!string.IsNullOrEmpty(e.Uri) &&
+                    !e.Uri.StartsWith(allowedOrigin, StringComparison.OrdinalIgnoreCase) &&
+                    !e.Uri.Equals("about:blank", StringComparison.OrdinalIgnoreCase))
+                {
+                    e.Cancel = true;
+                }
+            };
+            _webView.CoreWebView2.WebMessageReceived += (_, e) =>
+            {
+                if (!string.IsNullOrEmpty(e.Source) &&
+                    e.Source.StartsWith(allowedOrigin, StringComparison.OrdinalIgnoreCase))
+                {
+                    HandleWebMessage(e.WebMessageAsJson);
+                }
+            };
 
             _webView.CoreWebView2.Navigate(_url);
         }
@@ -1672,19 +1736,24 @@ internal sealed class HotkeyMessageWindow : NativeWindow, IDisposable
     public const int IdF9 = 0x1009;
     public const int IdF10 = 0x1010;
     private const int WmHotkey = 0x0312;
+    private const uint ModNoRepeat = 0x4000;
     private const uint VkF8 = 0x77;
     private const uint VkF9 = 0x78;
     private const uint VkF10 = 0x79;
 
     private readonly Action<int> _callback;
 
-    public HotkeyMessageWindow(Action<int> callback)
+    public HotkeyMessageWindow(Action<int> callback, Action<string>? onConflictLog = null)
     {
         _callback = callback;
         CreateHandle(new CreateParams());
-        NativeMethods.RegisterHotKey(Handle, IdF8, 0, VkF8);
-        NativeMethods.RegisterHotKey(Handle, IdF9, 0, VkF9);
-        NativeMethods.RegisterHotKey(Handle, IdF10, 0, VkF10);
+        foreach (var (id, vk, label) in new[] { (IdF8, VkF8, "F8"), (IdF9, VkF9, "F9"), (IdF10, VkF10, "F10") })
+        {
+            if (!NativeMethods.RegisterHotKey(Handle, id, ModNoRepeat, vk))
+            {
+                onConflictLog?.Invoke($"Global hotkey {label} could not be registered (already claimed by another app).");
+            }
+        }
     }
 
     protected override void WndProc(ref Message m)

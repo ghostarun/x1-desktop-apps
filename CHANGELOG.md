@@ -12,6 +12,16 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 7.4.0] — 2026-12-15
+
+**Git tag:** `zeroframe-v7.4.0` · **Matching controller/studio release:** `zeroframe` `v7.4.0`
+
+### Added & Hardened
+- **Clean Running-App Upgrades (`Program.cs`, `ZeroFrame-Setup.iss`):** Added `--quit` CLI + `QUIT` IPC pipe command invoked by `PrepareToInstall`, `[InstallDelete]` wiping stale `{app}\app` and `{app}\runtime` cleanly on upgrade, and guaranteed HKCU startup key removal on uninstall.
+- **Desktop Host Resilience & Security (`Program.cs`):** Async non-blocking controller startup with shared `HealthHttp`, dynamic loopback port fallback (`4410→4425`), WebView2 origin verification + loopback navigation lock, and `MOD_NOREPEAT` hotkeys with conflict logging.
+
+---
+
 ## [ZeroFrameDesktop 7.3.0] — 2026-12-15
 
 **Git tag:** `zeroframe-v7.3.0` · **Matching controller/studio release:** `zeroframe` `v7.3.0`

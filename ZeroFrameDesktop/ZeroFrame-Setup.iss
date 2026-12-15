@@ -4,7 +4,7 @@
 ; Clean uninstaller strictly preserves clips & SQLite DB in %LOCALAPPDATA%\ZeroFrame and Videos\ZeroFrame.
 
 #ifndef AppVersion
-  #define AppVersion "7.3.0"
+  #define AppVersion "7.4.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\release\ZeroFrame-Stage"
@@ -43,6 +43,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Shortcuts:"
 Name: "autostart"; Description: "Start ZeroFrame minimized in the Windows tray on login"; GroupDescription: "Startup:"; Flags: unchecked
+
+[InstallDelete]
+; Wipe stale previous controller/studio/runtime files cleanly on upgrade (preserves %LOCALAPPDATA%\ZeroFrame DB & Videos\ZeroFrame clips — B13)
+Type: filesandordirs; Name: "{app}\app"
+Type: filesandordirs; Name: "{app}\runtime"
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -89,10 +94,27 @@ begin
   end;
 end;
 
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExistingExe: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+  ExistingExe := ExpandConstant('{app}\ZeroFrame.exe');
+  if FileExists(ExistingExe) then
+  begin
+    // Ask any running ZeroFrame tray instance to shut down OBS/SQLite cleanly via IPC QUIT pipe before copying (B13)
+    Exec(ExistingExe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(800);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
   begin
+    // Always remove HKCU startup entry even if enabled via the tray menu rather than installer task
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ZeroFrame');
     if not UninstallSilent then
     begin
       MsgBox(
