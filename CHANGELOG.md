@@ -12,6 +12,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 7.3.0] — 2026-12-15
+
+**Git tag:** `zeroframe-v7.3.0` · **Matching controller/studio release:** `zeroframe` `v7.3.0`
+
+### Changed
+- **Version Sync (`ZeroFrame.csproj`, `ZeroFrame-Setup.iss`):** Synced native host assembly version and installer version to `7.3.0` alongside ZeroFrame v7.3.0 (Review Flow & Storage Accuracy).
+
+---
+
 ## [ZeroFrameDesktop 7.2.0] — 2026-12-15
 
 **Git tag:** `zeroframe-v7.2.0` · **Matching controller/studio release:** `zeroframe` `v7.2.0`
