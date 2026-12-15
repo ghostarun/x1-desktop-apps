@@ -732,7 +732,8 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
                 _appIcon,
                 () => _monitorWidget.ReloadPreferencesFromDisk(),
                 ct => WaitForBackendReadyAsync(15000, ct),
-                _controllerLogPath
+                _controllerLogPath,
+                () => _ = Task.Run(() => EnsureBackendStarted())
             );
             _studioForm.FormClosed += (_, _) =>
             {
@@ -1143,6 +1144,7 @@ internal sealed class ZeroFrameStudioForm : Form
     private readonly Action? _onWidgetPrefsUpdated;
     private readonly Func<CancellationToken, Task<bool>>? _waitForBackendReady;
     private readonly string? _controllerLogPath;
+    private readonly Action? _onRetryBackend;
     private readonly CancellationTokenSource _formCts = new();
     private readonly Icon _smallIcon;
     private readonly Icon _bigIcon;
@@ -1155,13 +1157,15 @@ internal sealed class ZeroFrameStudioForm : Form
         Icon icon,
         Action? onWidgetPrefsUpdated = null,
         Func<CancellationToken, Task<bool>>? waitForBackendReady = null,
-        string? controllerLogPath = null)
+        string? controllerLogPath = null,
+        Action? onRetryBackend = null)
     {
         _url = url;
         _userDataFolder = userDataFolder;
         _onWidgetPrefsUpdated = onWidgetPrefsUpdated;
         _waitForBackendReady = waitForBackendReady;
         _controllerLogPath = controllerLogPath;
+        _onRetryBackend = onRetryBackend;
         _smallIcon = ZeroFrameTrayContext.CreateZeroFrameIcon(16);
         _bigIcon = ZeroFrameTrayContext.CreateZeroFrameIcon(48);
 
@@ -1209,10 +1213,24 @@ internal sealed class ZeroFrameStudioForm : Form
         }
     }
 
+    private string ReadRecentLogTail(int maxLines = 8)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(_controllerLogPath) || !File.Exists(_controllerLogPath))
+                return "(No controller.log entries written yet)";
+            var lines = File.ReadLines(_controllerLogPath).Reverse().Take(maxLines).Reverse().ToArray();
+            return lines.Length > 0 ? string.Join("\n", lines) : "(controller.log is empty)";
+        }
+        catch
+        {
+            return "(Unable to read controller.log)";
+        }
+    }
+
     private string BuildSplashHtml(bool failed)
     {
         string safeLog = WebUtility.HtmlEncode(_controllerLogPath ?? "%LOCALAPPDATA%\\ZeroFrame\\logs\\controller.log");
-        string safeUrl = WebUtility.HtmlEncode(_url);
         if (!failed)
         {
             return """
@@ -1225,17 +1243,24 @@ internal sealed class ZeroFrameStudioForm : Form
                 </body></html>
                 """;
         }
+        string safeTail = WebUtility.HtmlEncode(ReadRecentLogTail(8));
         return $$"""
             <!doctype html>
             <html><body style="margin:0;height:100vh;background:#000;color:#e6e8ec;font-family:'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;padding:24px;text-align:center;">
               <div style="font-size:16px;font-weight:700;color:#ff9261;">ZeroFrame Controller Didn't Respond Yet</div>
-              <div style="font-size:12.5px;color:#9aa1ab;max-width:460px;line-height:1.5;">
+              <div style="font-size:12.5px;color:#9aa1ab;max-width:520px;line-height:1.5;">
                 First launch can take a few extra seconds while Windows Defender scans the local server.<br/>
-                Check <code style="color:#d6dbe2;">{{safeLog}}</code> if this keeps happening.
+                Log path: <code style="color:#d6dbe2;">{{safeLog}}</code>
               </div>
-              <button onclick="window.location.href='{{safeUrl}}'" style="margin-top:6px;padding:8px 18px;border-radius:8px;border:none;background:#ff9261;color:#0b0c0e;font-weight:700;cursor:pointer;font-size:13px;">
-                Retry Connection
-              </button>
+              <pre style="margin:4px 0;padding:10px 12px;max-width:640px;width:100%;max-height:150px;overflow:auto;text-align:left;background:#0c0e12;border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:#b8c0cc;font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-all;">{{safeTail}}</pre>
+              <div style="display:flex;gap:10px;margin-top:4px;">
+                <button onclick="window.chrome.webview.postMessage({type:'splashRetry'})" style="padding:8px 18px;border-radius:8px;border:none;background:#ff9261;color:#0b0c0e;font-weight:700;cursor:pointer;font-size:13px;">
+                  Retry Connection
+                </button>
+                <button onclick="window.chrome.webview.postMessage({type:'openLogFolder'})" style="padding:8px 14px;border-radius:8px;border:1px solid rgba(255,255,255,0.2);background:#14171c;color:#e6e8ec;font-weight:600;cursor:pointer;font-size:13px;">
+                  Open Log Folder
+                </button>
+              </div>
             </body></html>
             """;
     }
@@ -1301,6 +1326,12 @@ internal sealed class ZeroFrameStudioForm : Form
                 {
                     HandleWebMessage(e.WebMessageAsJson);
                 }
+                else if (string.IsNullOrEmpty(e.Source) ||
+                    e.Source.Equals("about:blank", StringComparison.OrdinalIgnoreCase) ||
+                    e.Source.StartsWith("data:text/html", StringComparison.OrdinalIgnoreCase))
+                {
+                    HandleSplashWebMessage(e.WebMessageAsJson);
+                }
             };
 
             await WaitAndNavigateAsync();
@@ -1323,6 +1354,33 @@ internal sealed class ZeroFrameStudioForm : Form
                 Process.Start(new ProcessStartInfo("https://go.microsoft.com/fwlink/p/?LinkId=2124703") { UseShellExecute = true });
             }
             BeginInvoke(Close);
+        }
+    }
+
+    private void HandleSplashWebMessage(string rawJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(rawJson);
+            string? type = doc.RootElement.TryGetProperty("type", out var t) ? t.GetString() : null;
+            if (type == "splashRetry")
+            {
+                _onRetryBackend?.Invoke();
+                BeginInvoke(() => _ = WaitAndNavigateAsync());
+            }
+            else if (type == "openLogFolder" && !string.IsNullOrEmpty(_controllerLogPath))
+            {
+                string? dir = Path.GetDirectoryName(_controllerLogPath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+                }
+            }
+        }
+        catch
+        {
+            // ignore malformed splash messages
         }
     }
 

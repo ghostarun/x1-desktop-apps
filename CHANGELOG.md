@@ -12,6 +12,16 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 7.5.0] — 2026-12-16 *(Core Gate — Local Release Candidate)*
+
+**Matching controller/studio release:** `zeroframe` `v7.5.0`
+
+### Fixed
+- **Honest Game FPS & True 1% Low (`TelemetryService.cs`):** Stopped falling back to OBS's `60 fps` canvas rate as game FPS when RTSS is absent; `fps_sessions` now persists genuine RTSS game telemetry only and computes `1% Low FPS = 1000 / P99(frametime_ms)` from actual frametime samples rather than the 5th percentile of per-poll FPS averages.
+- **Actionable Cold-Start Splash Recovery (`Program.cs`):** Splash timeout screen now displays the last 8 lines of `controller.log`, wires **`Retry Connection`** through `EnsureBackendStarted()` + `WaitAndNavigateAsync()` (instead of raw `window.location.href`), and adds an **`Open Log Folder`** button.
+
+---
+
 ## [ZeroFrameDesktop 7.4.2] — 2026-12-16
 
 **Git tag:** `zeroframe-v7.4.2` · **Matching controller/studio release:** `zeroframe` `v7.4.2`

@@ -485,8 +485,10 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             next.ControllerOnline = false;
         }
 
-        double sampleFps = rtss != null ? rtss.Fps : next.ObsFps;
-        double sampleFt = rtss != null ? rtss.FrameTimeMs : next.ObsFrameTimeMs;
+        // Honest FPS separation: NEVER substitute OBS's 60 fps canvas rate as game FPS!
+        // Only record real game FPS/frametime samples from RTSS shared memory.
+        double sampleFps = rtss != null ? rtss.Fps : 0;
+        double sampleFt = rtss != null ? rtss.FrameTimeMs : 0;
         List<FpsSample>? completedHistory = null;
         double completedDurSec = 0;
 
@@ -507,14 +509,14 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             }
             _wasRecording = next.RecordingActive;
 
-            if (readRtss && sampleFps > 0.1)
+            if (readRtss && rtss != null && sampleFps > 1.0)
             {
                 _history.Add(new FpsSample
                 {
                     Fps = sampleFps,
-                    FrameTimeMs = sampleFt,
+                    FrameTimeMs = sampleFt > 0.05 ? sampleFt : (1000.0 / sampleFps),
                     RecordingActive = next.RecordingActive,
-                    FromRtss = rtss != null
+                    FromRtss = true
                 });
                 if (_history.Count > HistoryCapacity)
                 {
@@ -557,19 +559,26 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
 
     private void PersistCompletedFpsSession(WidgetTelemetrySnapshot latestSnap, List<FpsSample> history, double durationSec)
     {
-        var onSamples = history.Where(s => s.RecordingActive && s.Fps > 1).ToList();
+        // Only persist genuine RTSS game telemetry — never fabricate game FPS from OBS 60 fps canvas!
+        var onSamples = history.Where(s => s.FromRtss && s.RecordingActive && s.Fps > 1).ToList();
         if (onSamples.Count < 8 || durationSec < 10) return;
 
         double recOnAvg = onSamples.Average(s => s.Fps);
-        var sortedOn = onSamples.Select(s => s.Fps).OrderBy(v => v).ToArray();
-        double low1 = sortedOn[Math.Max(0, (int)Math.Floor(sortedOn.Length * 0.05))];
+        // True 1% low = 1000 / P99(frametime_ms) from real frametime samples
+        var sortedFtMs = onSamples
+            .Select(s => s.FrameTimeMs > 0.05 ? s.FrameTimeMs : (1000.0 / s.Fps))
+            .OrderBy(v => v)
+            .ToArray();
+        int p99Idx = Math.Min(sortedFtMs.Length - 1, (int)Math.Floor((sortedFtMs.Length - 1) * 0.99));
+        double p99FtMs = sortedFtMs[p99Idx];
+        double low1 = p99FtMs > 0.05 ? (1000.0 / p99FtMs) : onSamples.Min(s => s.Fps);
 
-        var offSamples = history.Where(s => !s.RecordingActive && s.Fps > 1).ToList();
+        var offSamples = history.Where(s => s.FromRtss && !s.RecordingActive && s.Fps > 1).ToList();
         double? recOffAvg = offSamples.Count >= 4 ? offSamples.Average(s => s.Fps) : null;
         double? deltaPct = recOffAvg.HasValue && recOffAvg.Value > 1
             ? ((recOnAvg - recOffAvg.Value) / recOffAvg.Value) * 100.0
             : null;
-        string source = onSamples.Any(s => s.FromRtss) ? "RTSS" : "OBS";
+        string source = "RTSS";
 
         _ = Task.Run(async () =>
         {
