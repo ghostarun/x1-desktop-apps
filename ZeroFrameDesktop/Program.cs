@@ -784,7 +784,8 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
                 () => _monitorWidget.ReloadPreferencesFromDisk(),
                 ct => WaitForBackendReadyAsync(15000, ct),
                 _controllerLogPath,
-                () => _ = Task.Run(() => EnsureBackendStarted())
+                () => _ = Task.Run(() => EnsureBackendStarted()),
+                action => _monitorWidget.RunTroubleshootAction(action)
             );
             _studioForm.FormClosed += (_, _) =>
             {
@@ -1201,6 +1202,7 @@ internal sealed class ZeroFrameStudioForm : Form
     private readonly string _url;
     private readonly string _userDataFolder;
     private readonly Action? _onWidgetPrefsUpdated;
+    private readonly Action<string>? _onWidgetTroubleshoot;
     private readonly Func<CancellationToken, Task<bool>>? _waitForBackendReady;
     private readonly string? _controllerLogPath;
     private readonly Action? _onRetryBackend;
@@ -1217,11 +1219,13 @@ internal sealed class ZeroFrameStudioForm : Form
         Action? onWidgetPrefsUpdated = null,
         Func<CancellationToken, Task<bool>>? waitForBackendReady = null,
         string? controllerLogPath = null,
-        Action? onRetryBackend = null)
+        Action? onRetryBackend = null,
+        Action<string>? onWidgetTroubleshoot = null)
     {
         _url = url;
         _userDataFolder = userDataFolder;
         _onWidgetPrefsUpdated = onWidgetPrefsUpdated;
+        _onWidgetTroubleshoot = onWidgetTroubleshoot;
         _waitForBackendReady = waitForBackendReady;
         _controllerLogPath = controllerLogPath;
         _onRetryBackend = onRetryBackend;
@@ -1490,11 +1494,21 @@ internal sealed class ZeroFrameStudioForm : Form
                     extUrl.StartsWith("https://ntfy.sh/", StringComparison.OrdinalIgnoreCase) ||
                     extUrl.StartsWith("https://play.google.com/store/apps/details?id=io.heckel.ntfy", StringComparison.OrdinalIgnoreCase) ||
                     extUrl.StartsWith("https://apps.apple.com/app/ntfy/", StringComparison.OrdinalIgnoreCase) ||
-                    extUrl.StartsWith("https://support.discord.com/hc/en-us/articles/", StringComparison.OrdinalIgnoreCase);
+                    extUrl.StartsWith("https://support.discord.com/hc/en-us/articles/", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(extUrl, "ms-settings:gaming-gamemode", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(extUrl, "ms-settings:display-advancedgraphics", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(extUrl, "ms-settings:sound", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(extUrl, "ms-settings:powersleep", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(extUrl, "ms-settings:startupapps", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(extUrl, "ms-settings:display", StringComparison.OrdinalIgnoreCase);
                 if (allowed)
                 {
                     Process.Start(new ProcessStartInfo(extUrl) { UseShellExecute = true });
                 }
+            }
+            else if (type == "widgetTroubleshoot" && root.TryGetProperty("action", out var actProp) && actProp.GetString() is { Length: > 0 } wAct)
+            {
+                _onWidgetTroubleshoot?.Invoke(wAct);
             }
             else if (type == "launchInstaller" && root.TryGetProperty("path", out var instProp) && instProp.GetString() is { Length: > 0 } instPath)
             {

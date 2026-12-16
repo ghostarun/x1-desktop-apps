@@ -12,6 +12,19 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 7.6.0-canary.5] — 2026-12-16 *(Canary Branch `exp/hallucination` — 2nd-Monitor Widget Auto-Spawn Fix, Troubleshooter & Windows Settings Deep-Links)*
+
+**Matching controller/studio release:** `zeroframe` `exp/hallucination` (`v7.6.0-canary.5`)
+
+### Fixed & Added
+- **2nd-Monitor Widget Auto-Spawn Reliability (`MonitorWidget.cs`):**
+  - Added thread-safe `InvokeRequired` marshaling and Win32 `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW)` inside `SyncVisibilityForGameState` so fullscreen games never bury the widget and focus is never stolen.
+  - Updated `EnsureOnValidScreen(preferSecondary: gameRunning)` to rescue widgets stranded on the primary display back onto the secondary monitor when gameplay or recording starts.
+  - Added `RunTroubleshootAction` (`test_spawn`, `snap_secondary`, `snap_primary`, `reset_defaults`) exposed to Studio via the `widgetTroubleshoot` WebView2 IPC message.
+- **Direct Windows Settings Deep-Links (`Program.cs`):** Allowlisted 6 exact read-safe `ms-settings:` URIs (`gaming-gamemode`, `display-advancedgraphics`, `sound`, `powersleep`, `startupapps`, `display`) in `openExternalUrl` for 1-click OS navigation from Studio's Optimizer and Widget Troubleshooter.
+
+---
+
 ## [ZeroFrameDesktop 7.6.0-canary.4] — 2026-12-16 *(Canary Branch `exp/hallucination` — Engine A Live Vocal DSP v2 & Device Safety)*
 
 **Matching controller/studio release:** `zeroframe` `exp/hallucination` (`v7.6.0-canary.4`)

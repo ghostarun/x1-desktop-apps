@@ -114,6 +114,21 @@ internal sealed class ZeroFrameMonitorWidget : Form
 {
     private const int WsExToolWindow = 0x00000080;
     private const int WsExNoActivate = 0x08000000;
+    private static readonly IntPtr HwndTopMost = new(-1);
+    private const uint SwpNoActivate = 0x0010;
+    private const uint SwpShowWindow = 0x0040;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpNoSize = 0x0001;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(
+        IntPtr hWnd,
+        IntPtr hWndInsertAfter,
+        int X,
+        int Y,
+        int cx,
+        int cy,
+        uint uFlags);
     private const int WidgetWidth = 364;
     private const int HistoryCapacity = 120;
     private static readonly string RtssExePath = @"C:\Program Files (x86)\RivaTuner Statistics Server\RTSS.exe";
@@ -258,18 +273,81 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
     public void SyncVisibilityForGameState(bool gameRunning)
     {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            BeginInvoke(() => SyncVisibilityForGameState(gameRunning));
+            return;
+        }
         _lastKnownGameRunning = gameRunning;
         bool want = ShouldBeVisibleNow(gameRunning);
-        if (want && !Visible)
+        if (want)
         {
-            EnsureOnValidScreen();
-            Show();
+            EnsureOnValidScreen(preferSecondary: gameRunning);
+            if (!Visible)
+            {
+                Show();
+            }
             TopMost = _prefs.AlwaysOnTop;
+            if (_prefs.AlwaysOnTop && IsHandleCreated)
+            {
+                // Win32 SWP_NOACTIVATE | SWP_SHOWWINDOW guarantees surfacing on 2nd monitor without stealing game focus!
+                SetWindowPos(Handle, HwndTopMost, Left, Top, Width, Height, SwpNoActivate | SwpShowWindow);
+            }
             Invalidate();
         }
-        else if (!want && Visible)
+        else if (Visible)
         {
             Hide();
+        }
+    }
+
+    public void RunTroubleshootAction(string action)
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            BeginInvoke(() => RunTroubleshootAction(action));
+            return;
+        }
+        var secondary = Screen.AllScreens.FirstOrDefault(s => !s.Primary);
+        var primary = Screen.PrimaryScreen ?? Screen.AllScreens.FirstOrDefault();
+
+        if (string.Equals(action, "snap_secondary", StringComparison.OrdinalIgnoreCase))
+        {
+            var target = secondary ?? primary;
+            if (target != null)
+            {
+                AnchorToScreenTopRight(target);
+                SaveCurrentPosition();
+            }
+            ShowWidget(forceOverrideInGame: true);
+        }
+        else if (string.Equals(action, "snap_primary", StringComparison.OrdinalIgnoreCase))
+        {
+            if (primary != null)
+            {
+                AnchorToScreenTopRight(primary);
+                SaveCurrentPosition();
+            }
+            ShowWidget(forceOverrideInGame: true);
+        }
+        else if (string.Equals(action, "reset_defaults", StringComparison.OrdinalIgnoreCase))
+        {
+            _prefs.X = null;
+            _prefs.Y = null;
+            _prefs.Opacity = 1.0;
+            _prefs.AlwaysOnTop = true;
+            _prefs.Visible = true;
+            _prefs.OnlyShowInGame = false;
+            _prefs.Save(_prefsPath);
+            ApplyInitialPlacement();
+            SyncVisibilityForGameState(true);
+        }
+        else
+        {
+            // Default "test_spawn": force visible on valid screen + push to HWND_TOPMOST without stealing focus
+            ShowWidget(forceOverrideInGame: true);
         }
     }
 
@@ -363,13 +441,25 @@ internal sealed class ZeroFrameMonitorWidget : Form
         }
     }
 
-    private void EnsureOnValidScreen()
+    private void EnsureOnValidScreen(bool preferSecondary = false)
     {
         var rect = new Rectangle(Location, Size);
+        var secondary = Screen.AllScreens.FirstOrDefault(s => !s.Primary);
+        // If dual monitors exist and widget ended up on the primary monitor behind fullscreen gameplay, snap to 2nd monitor!
+        if (preferSecondary && secondary != null && !secondary.WorkingArea.IntersectsWith(rect))
+        {
+            AnchorToScreenTopRight(secondary);
+            SaveCurrentPosition();
+            return;
+        }
         if (!Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(rect)))
         {
-            var target = Screen.AllScreens.FirstOrDefault(s => !s.Primary) ?? Screen.PrimaryScreen;
-            if (target != null) AnchorToScreenTopRight(target);
+            var target = secondary ?? Screen.PrimaryScreen;
+            if (target != null)
+            {
+                AnchorToScreenTopRight(target);
+                SaveCurrentPosition();
+            }
         }
     }
 
@@ -564,7 +654,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
         }
         catch { }
 
-        bool gameRunning = next.Rtss != null || !string.IsNullOrEmpty(next.ActiveProcess);
+        bool gameRunning = next.Rtss != null || !string.IsNullOrEmpty(next.ActiveProcess) || next.RecordingActive;
         bool wantVisible = ShouldBeVisibleNow(gameRunning);
 
         // If hidden, no prefs changed, and still shouldn't show: do 0 UI work!
