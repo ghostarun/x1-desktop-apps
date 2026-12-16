@@ -528,6 +528,15 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         psi.Environment["ZEROFRAME_PORTABLE_ROOT"] = AppContext.BaseDirectory.TrimEnd('\\');
         psi.Environment["ZEROFRAME_APP_VERSION"] = GetAppVersion();
         psi.Environment["ZEROFRAME_CHANNEL"] = Program.IsCanary ? "canary" : "stable";
+        if (Program.IsCanary)
+        {
+            string canaryExports = Path.Combine(_appDataDir, "exports");
+            string canaryCache = Path.Combine(_appDataDir, "cache");
+            Directory.CreateDirectory(canaryExports);
+            Directory.CreateDirectory(canaryCache);
+            psi.Environment["ZEROFRAME_OUTPUT_ROOT"] = canaryExports;
+            psi.Environment["ZEROFRAME_CACHE_ROOT"] = canaryCache;
+        }
         psi.Environment["ZEROFRAME_GAME_BOOST_ENABLED"] = _gameBoostItem.Checked ? "true" : "false";
         psi.Environment["SEED_DEMO"] = "false";
 
