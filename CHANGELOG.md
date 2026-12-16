@@ -12,6 +12,22 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 7.6.0] — 2026-12-16 *(Release Candidate Branch `release/7.6.0` — Promotion Gate Hardening)*
+
+**Matching controller/studio release:** `zeroframe` `release/7.6.0` (`v7.6.0`)
+
+### Fixed & Hardened (Opus High Promotion Gate)
+- **Clean Release Branch & Version Sync (`ZeroFrame.csproj`, `ZeroFrame-Setup.iss`):** Cherry-picked strictly ZeroFrame commits onto `release/7.6.0` (excluding unrelated LogPose/Ikuzo commits) and synced all 4 `.csproj` version fields + Inno Setup `AppVersion` to **`7.6.0`**.
+- **Widget Troubleshooter Safety & Verified Native Ack (`MonitorWidget.cs`, `Program.cs`):**
+  - Made `test_spawn`, `snap_secondary`, and `snap_primary` use a **transient 10-second preview** with zero permanent mutation of `OnlyShowInGame`.
+  - Fixed `reset_defaults` to restore true defaults (`OnlyShowInGame = true`, `PinnedScreen = "auto"`).
+  - Added `PinnedScreen` (`"auto" | "secondary" | "primary"`) so `Pin to Primary` is never undone by telemetry ticks during gameplay; added single-monitor guard refusing `snap_secondary` honestly and preventing `HWND_TOPMOST` over fullscreen games on 1-monitor PCs.
+  - Eliminated per-tick `SetWindowPos(HWND_TOPMOST)` Z-order churn (now only asserted on hidden→visible transition or active preview) and stopped counting idle desktop recording as gameplay unless a known game process is active.
+  - Posted verified `widgetTroubleshootResult` JSON back to WebView2 so Studio displays exact native outcomes and refreshes `widgetPrefs` when changed.
+- **Origin & Update Path Hardening (`Program.cs`):** Tightened loopback origin checks to exact `Uri.Authority` comparison (preventing port prefix matches like `:44100`) and derived `launchInstaller`'s update directory from `_appDataDir`.
+
+---
+
 ## [ZeroFrameDesktop 7.6.0-canary.5] — 2026-12-16 *(Canary Branch `exp/hallucination` — 2nd-Monitor Widget Auto-Spawn Fix, Troubleshooter & Windows Settings Deep-Links)*
 
 **Matching controller/studio release:** `zeroframe` `exp/hallucination` (`v7.6.0-canary.5`)

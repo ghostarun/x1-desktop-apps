@@ -780,6 +780,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             _studioForm = new ZeroFrameStudioForm(
                 BaseUrl,
                 Path.Combine(_appDataDir, "WebView2"),
+                _appDataDir,
                 _appIcon,
                 () => _monitorWidget.ReloadPreferencesFromDisk(),
                 ct => WaitForBackendReadyAsync(15000, ct),
@@ -1201,8 +1202,9 @@ internal sealed class ZeroFrameStudioForm : Form
     private readonly WebView2 _webView;
     private readonly string _url;
     private readonly string _userDataFolder;
+    private readonly string _appDataDir;
     private readonly Action? _onWidgetPrefsUpdated;
-    private readonly Action<string>? _onWidgetTroubleshoot;
+    private readonly Func<string, WidgetTroubleshootResult>? _onWidgetTroubleshoot;
     private readonly Func<CancellationToken, Task<bool>>? _waitForBackendReady;
     private readonly string? _controllerLogPath;
     private readonly Action? _onRetryBackend;
@@ -1212,18 +1214,27 @@ internal sealed class ZeroFrameStudioForm : Form
     private bool _webViewInitialized;
     private bool _loadedLiveApp;
 
+    private static bool IsSameOrigin(string candidateUrl, Uri allowedUri)
+    {
+        if (!Uri.TryCreate(candidateUrl, UriKind.Absolute, out var parsed)) return false;
+        return string.Equals(parsed.Scheme, allowedUri.Scheme, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(parsed.Authority, allowedUri.Authority, StringComparison.OrdinalIgnoreCase);
+    }
+
     public ZeroFrameStudioForm(
         string url,
         string userDataFolder,
+        string appDataDir,
         Icon icon,
         Action? onWidgetPrefsUpdated = null,
         Func<CancellationToken, Task<bool>>? waitForBackendReady = null,
         string? controllerLogPath = null,
         Action? onRetryBackend = null,
-        Action<string>? onWidgetTroubleshoot = null)
+        Func<string, WidgetTroubleshootResult>? onWidgetTroubleshoot = null)
     {
         _url = url;
         _userDataFolder = userDataFolder;
+        _appDataDir = appDataDir;
         _onWidgetPrefsUpdated = onWidgetPrefsUpdated;
         _onWidgetTroubleshoot = onWidgetTroubleshoot;
         _waitForBackendReady = waitForBackendReady;
@@ -1371,11 +1382,11 @@ internal sealed class ZeroFrameStudioForm : Form
             _webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
 
-            string allowedOrigin = new Uri(_url).GetLeftPart(UriPartial.Authority);
+            var allowedUri = new Uri(_url);
             _webView.CoreWebView2.NavigationStarting += (_, e) =>
             {
                 if (!string.IsNullOrEmpty(e.Uri) &&
-                    !e.Uri.StartsWith(allowedOrigin, StringComparison.OrdinalIgnoreCase) &&
+                    !IsSameOrigin(e.Uri, allowedUri) &&
                     !e.Uri.Equals("about:blank", StringComparison.OrdinalIgnoreCase) &&
                     !e.Uri.StartsWith("data:text/html", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1385,7 +1396,7 @@ internal sealed class ZeroFrameStudioForm : Form
             _webView.CoreWebView2.WebMessageReceived += (_, e) =>
             {
                 if (!string.IsNullOrEmpty(e.Source) &&
-                    e.Source.StartsWith(allowedOrigin, StringComparison.OrdinalIgnoreCase))
+                    IsSameOrigin(e.Source, allowedUri))
                 {
                     HandleWebMessage(e.WebMessageAsJson);
                 }
@@ -1484,9 +1495,9 @@ internal sealed class ZeroFrameStudioForm : Form
             }
             else if (type == "openExternalUrl" && root.TryGetProperty("url", out var uProp) && uProp.GetString() is { Length: > 0 } extUrl)
             {
-                string localOrigin = new Uri(_url).GetLeftPart(UriPartial.Authority);
+                var localUri = new Uri(_url);
                 bool allowed =
-                    extUrl.StartsWith(localOrigin, StringComparison.OrdinalIgnoreCase) ||
+                    IsSameOrigin(extUrl, localUri) ||
                     extUrl.StartsWith("https://obsproject.com/", StringComparison.OrdinalIgnoreCase) ||
                     extUrl.StartsWith("https://www.guru3d.com/", StringComparison.OrdinalIgnoreCase) ||
                     extUrl.StartsWith("https://www.msi.com/", StringComparison.OrdinalIgnoreCase) ||
@@ -1508,13 +1519,26 @@ internal sealed class ZeroFrameStudioForm : Form
             }
             else if (type == "widgetTroubleshoot" && root.TryGetProperty("action", out var actProp) && actProp.GetString() is { Length: > 0 } wAct)
             {
-                _onWidgetTroubleshoot?.Invoke(wAct);
+                var result = _onWidgetTroubleshoot?.Invoke(wAct);
+                if (result != null)
+                {
+                    string resp = JsonSerializer.Serialize(new
+                    {
+                        type = "widgetTroubleshootResult",
+                        action = result.Action,
+                        ok = result.Ok,
+                        screen = result.Screen,
+                        monitors = result.Monitors,
+                        message = result.Message,
+                        prefsChanged = result.PrefsChanged
+                    });
+                    _webView.CoreWebView2?.PostWebMessageAsJson(resp);
+                }
             }
             else if (type == "launchInstaller" && root.TryGetProperty("path", out var instProp) && instProp.GetString() is { Length: > 0 } instPath)
             {
                 string expectedDir = Path.GetFullPath(Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "ZeroFrame",
+                    _appDataDir,
                     "updates"
                 )).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 string fullInst = Path.GetFullPath(instPath);

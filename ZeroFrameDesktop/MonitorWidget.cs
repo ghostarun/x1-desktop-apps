@@ -15,6 +15,7 @@ internal sealed class WidgetPreferences
     public string TelemetryMode { get; set; } = "monitor_and_store"; // "zero_impact" | "live_metrics" | "monitor_and_store"
     public bool AlwaysOnTop { get; set; } = true;
     public bool CompactMode { get; set; } = false;
+    public string PinnedScreen { get; set; } = "auto"; // "auto" | "secondary" | "primary"
     public double Opacity { get; set; } = 1.0;
     public int? X { get; set; }
     public int? Y { get; set; }
@@ -56,6 +57,14 @@ internal sealed class WidgetPreferences
 }
 
 internal sealed record RtssReading(string AppName, double Fps, double FrameTimeMs);
+
+internal sealed record WidgetTroubleshootResult(
+    string Action,
+    bool Ok,
+    string Screen,
+    int Monitors,
+    string Message,
+    bool PrefsChanged);
 
 internal readonly struct FpsSample
 {
@@ -264,12 +273,34 @@ internal sealed class ZeroFrameMonitorWidget : Form
     public string TelemetryMode => _prefs.TelemetryMode;
     private DateTime _prefsLastWriteUtc = DateTime.MinValue;
     private bool _lastKnownGameRunning;
+    private DateTime _testPreviewUntilUtc = DateTime.MinValue;
+    private System.Windows.Forms.Timer? _testPreviewTimer;
+
+    private bool IsTestPreviewActive() => DateTime.UtcNow < _testPreviewUntilUtc;
 
     public bool ShouldBeVisibleNow(bool gameRunning) =>
-        _prefs.Visible && (!_prefs.OnlyShowInGame || gameRunning);
+        IsTestPreviewActive() || (_prefs.Visible && (!_prefs.OnlyShowInGame || gameRunning));
 
     private bool IsZeroImpact() =>
         string.Equals(_prefs.TelemetryMode, "zero_impact", StringComparison.OrdinalIgnoreCase);
+
+    private void StartTransientPreview(int seconds = 10)
+    {
+        _testPreviewUntilUtc = DateTime.UtcNow.AddSeconds(seconds);
+        if (_testPreviewTimer == null)
+        {
+            _testPreviewTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _testPreviewTimer.Tick += (_, _) =>
+            {
+                if (!IsTestPreviewActive())
+                {
+                    _testPreviewTimer?.Stop();
+                    SyncVisibilityForGameState(_lastKnownGameRunning);
+                }
+            };
+        }
+        _testPreviewTimer.Start();
+    }
 
     public void SyncVisibilityForGameState(bool gameRunning)
     {
@@ -280,21 +311,31 @@ internal sealed class ZeroFrameMonitorWidget : Form
             return;
         }
         _lastKnownGameRunning = gameRunning;
+        bool previewing = IsTestPreviewActive();
         bool want = ShouldBeVisibleNow(gameRunning);
         if (want)
         {
             EnsureOnValidScreen(preferSecondary: gameRunning);
-            if (!Visible)
+            bool wasHidden = !Visible;
+            if (wasHidden)
             {
                 Show();
             }
-            TopMost = _prefs.AlwaysOnTop;
-            if (_prefs.AlwaysOnTop && IsHandleCreated)
+
+            // Never pin HWND_TOPMOST over a fullscreen game on a single-monitor setup during normal gameplay
+            var screens = Screen.AllScreens;
+            bool onPrimary = Screen.FromControl(this).Primary;
+            bool safeForTopMost = _prefs.AlwaysOnTop && (previewing || !gameRunning || (screens.Length >= 2 && !onPrimary));
+            if (TopMost != safeForTopMost)
             {
-                // Win32 SWP_NOACTIVATE | SWP_SHOWWINDOW guarantees surfacing on 2nd monitor without stealing game focus!
+                TopMost = safeForTopMost;
+            }
+            // Only assert Win32 Z-order on hidden->visible transition or active preview (avoid per-tick Z-order churn!)
+            if (safeForTopMost && IsHandleCreated && (wasHidden || previewing))
+            {
                 SetWindowPos(Handle, HwndTopMost, Left, Top, Width, Height, SwpNoActivate | SwpShowWindow);
             }
-            Invalidate();
+            if (wasHidden) Invalidate();
         }
         else if (Visible)
         {
@@ -302,53 +343,104 @@ internal sealed class ZeroFrameMonitorWidget : Form
         }
     }
 
-    public void RunTroubleshootAction(string action)
+    public WidgetTroubleshootResult RunTroubleshootAction(string action)
     {
-        if (IsDisposed) return;
+        if (IsDisposed)
+        {
+            return new WidgetTroubleshootResult(action, false, "none", Screen.AllScreens.Length, "Widget is disposed.", false);
+        }
         if (InvokeRequired)
         {
-            BeginInvoke(() => RunTroubleshootAction(action));
-            return;
+            return (WidgetTroubleshootResult)Invoke(() => RunTroubleshootAction(action));
         }
-        var secondary = Screen.AllScreens.FirstOrDefault(s => !s.Primary);
-        var primary = Screen.PrimaryScreen ?? Screen.AllScreens.FirstOrDefault();
+
+        var screens = Screen.AllScreens;
+        int monitors = screens.Length;
+        var secondary = screens.FirstOrDefault(s => !s.Primary);
+        var primary = Screen.PrimaryScreen ?? screens.FirstOrDefault();
 
         if (string.Equals(action, "snap_secondary", StringComparison.OrdinalIgnoreCase))
         {
-            var target = secondary ?? primary;
-            if (target != null)
+            if (secondary == null)
             {
-                AnchorToScreenTopRight(target);
-                SaveCurrentPosition();
+                return new WidgetTroubleshootResult(
+                    action,
+                    false,
+                    "primary",
+                    monitors,
+                    "Only 1 monitor detected — connect a 2nd display to snap there.",
+                    false);
             }
-            ShowWidget(forceOverrideInGame: true);
+            _prefs.PinnedScreen = "secondary";
+            AnchorToScreenTopRight(secondary);
+            SaveCurrentPosition();
+            StartTransientPreview(10);
+            SyncVisibilityForGameState(_lastKnownGameRunning);
+            return new WidgetTroubleshootResult(
+                action,
+                true,
+                "secondary",
+                monitors,
+                $"Snapped widget to 2nd monitor top-right ({monitors} displays). Previewing for 10s without changing Auto-Hide.",
+                true);
         }
-        else if (string.Equals(action, "snap_primary", StringComparison.OrdinalIgnoreCase))
+
+        if (string.Equals(action, "snap_primary", StringComparison.OrdinalIgnoreCase))
         {
-            if (primary != null)
+            if (primary == null)
             {
-                AnchorToScreenTopRight(primary);
-                SaveCurrentPosition();
+                return new WidgetTroubleshootResult(action, false, "none", monitors, "No primary display detected.", false);
             }
-            ShowWidget(forceOverrideInGame: true);
+            _prefs.PinnedScreen = "primary";
+            AnchorToScreenTopRight(primary);
+            SaveCurrentPosition();
+            StartTransientPreview(10);
+            SyncVisibilityForGameState(_lastKnownGameRunning);
+            return new WidgetTroubleshootResult(
+                action,
+                true,
+                "primary",
+                monitors,
+                "Pinned widget to Primary monitor top-right (won't auto-move while gaming). Previewing for 10s.",
+                true);
         }
-        else if (string.Equals(action, "reset_defaults", StringComparison.OrdinalIgnoreCase))
+
+        if (string.Equals(action, "reset_defaults", StringComparison.OrdinalIgnoreCase))
         {
             _prefs.X = null;
             _prefs.Y = null;
             _prefs.Opacity = 1.0;
             _prefs.AlwaysOnTop = true;
             _prefs.Visible = true;
-            _prefs.OnlyShowInGame = false;
+            _prefs.OnlyShowInGame = true;
+            _prefs.PinnedScreen = "auto";
             _prefs.Save(_prefsPath);
+            _prefsLastWriteUtc = File.Exists(_prefsPath) ? File.GetLastWriteTimeUtc(_prefsPath) : DateTime.UtcNow;
             ApplyInitialPlacement();
-            SyncVisibilityForGameState(true);
+            StartTransientPreview(10);
+            SyncVisibilityForGameState(_lastKnownGameRunning);
+            string screenName = secondary != null ? "secondary" : "primary";
+            return new WidgetTroubleshootResult(
+                action,
+                true,
+                screenName,
+                monitors,
+                "Restored true defaults (Auto-Hide: ON, Screen: Auto). Previewing for 10s.",
+                true);
         }
-        else
-        {
-            // Default "test_spawn": force visible on valid screen + push to HWND_TOPMOST without stealing focus
-            ShowWidget(forceOverrideInGame: true);
-        }
+
+        // Default "test_spawn": transient 10s preview with ZERO permanent pref mutation
+        EnsureOnValidScreen(preferSecondary: false);
+        StartTransientPreview(10);
+        SyncVisibilityForGameState(_lastKnownGameRunning);
+        bool onSec = !Screen.FromControl(this).Primary;
+        return new WidgetTroubleshootResult(
+            action,
+            true,
+            onSec ? "secondary" : "primary",
+            monitors,
+            $"Widget preview active for 10s on {(onSec ? "2nd" : "primary")} monitor ({monitors} display{(monitors == 1 ? "" : "s")}). Auto-Hide setting unchanged.",
+            false);
     }
 
     public void ReloadPreferencesFromDisk()
@@ -445,8 +537,10 @@ internal sealed class ZeroFrameMonitorWidget : Form
     {
         var rect = new Rectangle(Location, Size);
         var secondary = Screen.AllScreens.FirstOrDefault(s => !s.Primary);
-        // If dual monitors exist and widget ended up on the primary monitor behind fullscreen gameplay, snap to 2nd monitor!
-        if (preferSecondary && secondary != null && !secondary.WorkingArea.IntersectsWith(rect))
+        string pin = (_prefs.PinnedScreen ?? "auto").ToLowerInvariant();
+        // Respect explicit user pin to primary monitor; only auto-snap to secondary when pin is "secondary" or "auto"
+        bool wantSecondary = pin == "secondary" || (pin == "auto" && preferSecondary);
+        if (wantSecondary && secondary != null && !secondary.WorkingArea.IntersectsWith(rect))
         {
             AnchorToScreenTopRight(secondary);
             SaveCurrentPosition();
@@ -454,7 +548,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
         }
         if (!Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(rect)))
         {
-            var target = secondary ?? Screen.PrimaryScreen;
+            var target = pin == "primary" ? (Screen.PrimaryScreen ?? secondary) : (secondary ?? Screen.PrimaryScreen);
             if (target != null)
             {
                 AnchorToScreenTopRight(target);
@@ -654,7 +748,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
         }
         catch { }
 
-        bool gameRunning = next.Rtss != null || !string.IsNullOrEmpty(next.ActiveProcess) || next.RecordingActive;
+        bool knownGameProcess = !string.IsNullOrEmpty(next.ActiveProcess);
+        bool gameRunning = knownGameProcess || next.Rtss != null;
         bool wantVisible = ShouldBeVisibleNow(gameRunning);
 
         // If hidden, no prefs changed, and still shouldn't show: do 0 UI work!
