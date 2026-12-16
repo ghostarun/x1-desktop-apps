@@ -17,8 +17,12 @@ namespace ZeroFrameDesktop;
 
 internal static class Program
 {
-    private const string MutexName = "Global\\ZeroFrameDesktopApp_v1";
-    private const string PipeName = "ZeroFrameDesktopApp_IPC_v1";
+    internal static readonly bool IsCanary =
+        File.Exists(Path.Combine(AppContext.BaseDirectory, "canary.channel"))
+        || string.Equals(Environment.GetEnvironmentVariable("ZEROFRAME_CHANNEL"), "canary", StringComparison.OrdinalIgnoreCase);
+
+    private static string MutexName => IsCanary ? "Global\\ZeroFrameDesktopApp_Canary_v1" : "Global\\ZeroFrameDesktopApp_v1";
+    private static string PipeName => IsCanary ? "ZeroFrameDesktopApp_Canary_IPC_v1" : "ZeroFrameDesktopApp_IPC_v1";
 
     [STAThread]
     private static void Main(string[] args)
@@ -66,12 +70,12 @@ internal static class Program
 
 internal sealed class ZeroFrameTrayContext : ApplicationContext
 {
-    private const int DefaultPort = 4410;
+    private static int DefaultPort => Program.IsCanary ? 4412 : 4410;
     private readonly int Port;
     private readonly string BaseUrl;
     private static readonly HttpClient HealthHttp = new() { Timeout = TimeSpan.FromMilliseconds(450) };
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string RunValueName = "ZeroFrame";
+    private static string RunValueName => Program.IsCanary ? "ZeroFrameCanary" : "ZeroFrame";
 
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _appIcon;
@@ -126,14 +130,48 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         public bool MicHypeEnabled { get; set; } = false;   // Opt-in OFF by default so Win11 mic privacy indicator stays off (B12)
     }
 
+    private static void SeedCanaryDataFromStableIfNeeded(string stableDir, string canaryDir)
+    {
+        try
+        {
+            string canaryDb = Path.Combine(canaryDir, "zeroframe.sqlite");
+            string stableDb = Path.Combine(stableDir, "zeroframe.sqlite");
+            if (!File.Exists(canaryDb) && File.Exists(stableDb))
+            {
+                File.Copy(stableDb, canaryDb, overwrite: false);
+                foreach (string suffix in new[] { "-wal", "-shm" })
+                {
+                    string src = stableDb + suffix;
+                    string dst = canaryDb + suffix;
+                    if (File.Exists(src) && !File.Exists(dst))
+                    {
+                        File.Copy(src, dst, overwrite: false);
+                    }
+                }
+            }
+            string canaryPrefs = Path.Combine(canaryDir, "widget-prefs.json");
+            string stablePrefs = Path.Combine(stableDir, "widget-prefs.json");
+            if (!File.Exists(canaryPrefs) && File.Exists(stablePrefs))
+            {
+                File.Copy(stablePrefs, canaryPrefs, overwrite: false);
+            }
+        }
+        catch
+        {
+            // Non-fatal: Canary can start with a fresh DB if stable DB is locked or absent
+        }
+    }
+
     public ZeroFrameTrayContext(bool startInTray, bool forceShowWidget = false)
     {
         _uiSync = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
-        _appDataDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ZeroFrame"
-        );
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        _appDataDir = Path.Combine(localAppData, Program.IsCanary ? "ZeroFrame-Canary" : "ZeroFrame");
         Directory.CreateDirectory(_appDataDir);
+        if (Program.IsCanary)
+        {
+            SeedCanaryDataFromStableIfNeeded(Path.Combine(localAppData, "ZeroFrame"), _appDataDir);
+        }
         _desktopPrefsPath = Path.Combine(_appDataDir, "desktop-prefs.json");
         _controllerLogPath = Path.Combine(_appDataDir, "logs", "controller.log");
 
@@ -244,7 +282,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         _trayIcon = new NotifyIcon
         {
             Icon = _appIcon,
-            Text = "ZeroFrame — Gaming Tray Active (F8 Clip)",
+            Text = Program.IsCanary ? "ZeroFrame Canary — Experimental Lab Active" : "ZeroFrame — Gaming Tray Active (F8 Clip)",
             Visible = true,
             ContextMenuStrip = menu
         };
@@ -489,6 +527,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         psi.Environment["ZEROFRAME_DB_PATH"] = dbPath;
         psi.Environment["ZEROFRAME_PORTABLE_ROOT"] = AppContext.BaseDirectory.TrimEnd('\\');
         psi.Environment["ZEROFRAME_APP_VERSION"] = GetAppVersion();
+        psi.Environment["ZEROFRAME_CHANNEL"] = Program.IsCanary ? "canary" : "stable";
         psi.Environment["ZEROFRAME_GAME_BOOST_ENABLED"] = _gameBoostItem.Checked ? "true" : "false";
         psi.Environment["SEED_DEMO"] = "false";
 
@@ -1180,7 +1219,7 @@ internal sealed class ZeroFrameStudioForm : Form
         _smallIcon = ZeroFrameTrayContext.CreateZeroFrameIcon(16);
         _bigIcon = ZeroFrameTrayContext.CreateZeroFrameIcon(48);
 
-        Text = "ZeroFrame";
+        Text = Program.IsCanary ? "ZeroFrame [CANARY]" : "ZeroFrame";
         Icon = _bigIcon;
         Width = 1260;
         Height = 820;
