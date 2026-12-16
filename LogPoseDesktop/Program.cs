@@ -8,12 +8,12 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 using Microsoft.Win32;
 
-namespace LogPoseDesktop;
+namespace IkuzoDesktop;
 
 internal static class Program
 {
-    private const string MutexName = "Global\\LogPoseDesktopApp_v1";
-    private const string PipeName = "LogPoseDesktopApp_IPC_v1";
+    private const string MutexName = "Global\\IkuzoDesktopApp_v10";
+    private const string PipeName = "IkuzoDesktopApp_IPC_v10";
 
     [STAThread]
     private static void Main(string[] args)
@@ -28,7 +28,7 @@ internal static class Program
         }
 
         ApplicationConfiguration.Initialize();
-        using var app = new LogPoseTrayContext(startMinimized);
+        using var app = new IkuzoTrayContext(startMinimized);
         Application.Run(app);
     }
 
@@ -51,45 +51,55 @@ internal static class Program
     internal static string PipeChannel => PipeName;
 }
 
-internal sealed class LogPoseTrayContext : ApplicationContext
+internal sealed class IkuzoTrayContext : ApplicationContext
 {
-    private const int Port = 4242;
-    private const string BaseUrl = "http://127.0.0.1:4242";
+    private static readonly string[] DefaultCandidateUrls =
+    {
+        "http://thuli.tailc872b0.ts.net:4242",
+        "http://100.74.245.103:4242",
+        "http://192.168.68.50:4242",
+        "http://192.168.0.156:4242",
+    };
+
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string RunValueName = "LogPose";
+    private const string RunValueName = "Ikuzo";
+    private const string LegacyRunValueName = "LogPose";
 
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _appIcon;
     private readonly ToolStripMenuItem _startupItem;
-    private readonly ToolStripMenuItem _nudgeItem;
+    private readonly ToolStripMenuItem _statusItem;
     private readonly SynchronizationContext _uiSync;
-    private readonly System.Windows.Forms.Timer _nudgeTimer;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(3) };
     private readonly CancellationTokenSource _cts = new();
     private readonly string _appDataDir;
-    private readonly string _serverEntry;
-    private readonly string _nodeExe;
-    private readonly JobObject _job = new();
-    private Process? _backendProc;
-    private LogPoseMainForm? _mainForm;
-    private DateTime _lastNudgeUtc = DateTime.MinValue;
+    private readonly string[] _candidateUrls;
+    private string _activeUrl;
+    private IkuzoMainForm? _mainForm;
+    private HotkeyWindow? _hotkeyWindow;
     private bool _isQuitting;
 
-    public LogPoseTrayContext(bool startMinimized)
+    public IkuzoTrayContext(bool startMinimized)
     {
         _uiSync = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _appDataDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "LogPose"
+            "Ikuzo"
         );
         Directory.CreateDirectory(_appDataDir);
 
-        var cfg = LoadLaunchConfig();
-        _serverEntry = cfg.ServerEntry;
-        _nodeExe = cfg.NodeExe;
+        _candidateUrls = LoadCandidateUrls();
+        _activeUrl = _candidateUrls[0];
+        _appIcon = CreateIkuzoIcon();
 
-        _appIcon = CreateLogPoseIcon();
+        // Clean up legacy LogPose autostart entry if still registered
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true);
+            key?.DeleteValue(LegacyRunValueName, false);
+        }
+        catch { }
 
+        _statusItem = new ToolStripMenuItem("Server: connecting…") { Enabled = false };
         _startupItem = new ToolStripMenuItem("Start with Windows")
         {
             CheckOnClick = true,
@@ -97,45 +107,39 @@ internal sealed class LogPoseTrayContext : ApplicationContext
         };
         _startupItem.Click += (_, _) => SetAutoStart(_startupItem.Checked);
 
-        _nudgeItem = new ToolStripMenuItem("Gentle Hydration & Break Nudges")
-        {
-            CheckOnClick = true,
-            Checked = true
-        };
-
         var menu = new ContextMenuStrip();
-        menu.Items.Add("Open Log Pose", null, (_, _) => ShowMainWindow());
-        menu.Items.Add("Copy Local URL", null, (_, _) =>
+        menu.Items.Add("Open Ikuzo (Ctrl+Alt+I)", null, (_, _) => ShowMainWindow());
+        menu.Items.Add("Reconnect to thuli", null, async (_, _) => await ReconnectAsync(showToast: true));
+        menu.Items.Add("Copy Active URL", null, (_, _) =>
         {
-            Clipboard.SetText(BaseUrl);
-            ShowBalloon("Log Pose", $"Copied {BaseUrl}");
+            Clipboard.SetText(_activeUrl);
+            if (!IsCompetitiveGameRunning()) ShowBalloon("Ikuzo", $"Copied {_activeUrl}");
         });
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(_nudgeItem);
+        menu.Items.Add(_statusItem);
         menu.Items.Add(_startupItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Quit Log Pose", null, (_, _) => QuitApp());
+        menu.Items.Add("Quit Ikuzo", null, (_, _) => QuitApp());
 
         _trayIcon = new NotifyIcon
         {
             Icon = _appIcon,
-            Text = "Log Pose",
+            Text = "Ikuzo",
             Visible = true,
             ContextMenuStrip = menu
         };
         _trayIcon.DoubleClick += (_, _) => ShowMainWindow();
         _trayIcon.MouseClick += (_, e) =>
         {
-            if (e.Button == MouseButtons.Left) ShowMainWindow();
+            if (e.Button == MouseButtons.Left) ToggleMainWindow();
         };
 
+        _hotkeyWindow = new HotkeyWindow(() => ToggleMainWindow());
         StartIpcListener();
-        EnsureBackendStarted();
 
-        // Gentle 30-minute gaming-aware hydration & standing break check (never interrupts active games or quiet hours)
-        _nudgeTimer = new System.Windows.Forms.Timer { Interval = 30 * 60 * 1000 };
-        _nudgeTimer.Tick += async (_, _) => await CheckGentleNudgeAsync();
-        _nudgeTimer.Start();
+        // Resolve live thuli URL quickly before opening window
+        _activeUrl = ResolveBestServerUrlSync(_candidateUrls);
+        UpdateStatusLabel();
 
         if (!startMinimized)
         {
@@ -145,162 +149,83 @@ internal sealed class LogPoseTrayContext : ApplicationContext
 
     private static bool IsCompetitiveGameRunning()
     {
-        string[] games = { "Overwatch", "VALORANT-Win64-Shipping", "Marvel-Win64-Shipping" };
+        string[] games = { "Overwatch", "VALORANT-Win64-Shipping", "Discovery", "Marvel-Win64-Shipping" };
         foreach (var g in games)
         {
             try
             {
                 if (Process.GetProcessesByName(g).Length > 0) return true;
             }
-            catch
-            {
-                // ignore
-            }
+            catch { }
         }
         return false;
     }
 
-    private async Task CheckGentleNudgeAsync()
+    private static string[] LoadCandidateUrls()
     {
-        if (!_nudgeItem.Checked || _isQuitting) return;
-        if ((DateTime.UtcNow - _lastNudgeUtc).TotalMinutes < 55) return;
-        if (IsCompetitiveGameRunning()) return;
-
-        // Respect quiet hours (01:00 - 07:30 local)
-        int hour = DateTime.Now.Hour;
-        if (hour >= 1 && hour < 8) return;
-
-        try
-        {
-            string json = await _http.GetStringAsync($"{BaseUrl}/api/sync/snapshot");
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("hydration", out var hyd))
-            {
-                int ml = hyd.TryGetProperty("ml", out var m) ? m.GetInt32() : 0;
-                int goal = hyd.TryGetProperty("goalMl", out var g) ? g.GetInt32() : 2500;
-                if (ml < goal)
-                {
-                    _lastNudgeUtc = DateTime.UtcNow;
-                    ShowBalloon("Log Pose — Hydration & Stretch", $"Water at {ml} / {goal} ml. Quick glass + 2-min stand break?");
-                }
-            }
-        }
-        catch
-        {
-            // ignore transient server hiccup
-        }
-    }
-
-    private sealed record LaunchConfig(string ServerEntry, string NodeExe);
-
-    private static LaunchConfig LoadLaunchConfig()
-    {
-        string exeDir = AppContext.BaseDirectory;
-        string cfgPath = Path.Combine(exeDir, "app-config.json");
-        string defaultServer = Path.GetFullPath(
-            Path.Combine(exeDir, "..", "..", "log-pose", "server", "dist", "index.js")
-        );
-        string defaultNode = FindNodeExe();
-
+        string cfgPath = Path.Combine(AppContext.BaseDirectory, "app-config.json");
         if (File.Exists(cfgPath))
         {
             try
             {
                 using var doc = JsonDocument.Parse(File.ReadAllText(cfgPath));
                 var root = doc.RootElement;
-                string s = root.TryGetProperty("serverEntry", out var se) && se.GetString() is { Length: > 0 } sv
-                    ? sv
-                    : defaultServer;
-                string n = root.TryGetProperty("nodeExe", out var ne) && ne.GetString() is { Length: > 0 } nv && File.Exists(nv)
-                    ? nv
-                    : defaultNode;
-                return new LaunchConfig(s, n);
+                var list = new List<string>();
+                if (root.TryGetProperty("serverUrl", out var single) && single.GetString() is { Length: > 0 } su)
+                {
+                    list.Add(su.TrimEnd('/'));
+                }
+                if (root.TryGetProperty("serverUrls", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in arr.EnumerateArray())
+                    {
+                        if (el.GetString() is { Length: > 0 } u) list.Add(u.TrimEnd('/'));
+                    }
+                }
+                if (list.Count > 0) return list.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             }
-            catch
+            catch { }
+        }
+        return DefaultCandidateUrls;
+    }
+
+    private static string ResolveBestServerUrlSync(string[] candidates)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(1200) };
+        foreach (var url in candidates)
+        {
+            try
             {
-                // Fall back to defaults
+                var resp = http.GetAsync($"{url}/api/health").GetAwaiter().GetResult();
+                if (resp.IsSuccessStatusCode) return url;
             }
+            catch { }
         }
-
-        return new LaunchConfig(defaultServer, defaultNode);
+        return candidates[0];
     }
 
-    private static string FindNodeExe()
+    private async Task ReconnectAsync(bool showToast)
     {
-        string[] candidates =
+        string best = await Task.Run(() => ResolveBestServerUrlSync(_candidateUrls));
+        _activeUrl = best;
+        UpdateStatusLabel();
+        _mainForm?.NavigateTo(_activeUrl);
+        if (showToast && !IsCompetitiveGameRunning())
         {
-            @"G:\dev\scoop\apps\nodejs-lts\current\node.exe",
-            @"C:\Program Files\nodejs\node.exe",
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @"scoop\shims\node.exe")
-        };
-        foreach (var c in candidates)
-        {
-            if (File.Exists(c)) return c;
-        }
-        return "node";
-    }
-
-    private void EnsureBackendStarted()
-    {
-        if (IsBackendHealthySync()) return;
-        if (!File.Exists(_serverEntry))
-        {
-            MessageBox.Show(
-                $"Log Pose server entry not found:\n{_serverEntry}",
-                "Log Pose",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error
-            );
-            return;
-        }
-
-        string dbPath = Path.Combine(_appDataDir, "log-pose.sqlite");
-        string serverDir = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(_serverEntry)!, ".."));
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = _nodeExe,
-            Arguments = $"\"{_serverEntry}\"",
-            WorkingDirectory = serverDir,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        psi.Environment["HOST"] = "127.0.0.1";
-        psi.Environment["PORT"] = Port.ToString();
-        psi.Environment["DB_PATH"] = dbPath;
-        psi.Environment["AUTH_DISABLED"] = "true";
-        psi.Environment["LOG_POSE_SEED_TASKS"] = "false";
-        psi.Environment["PUBLIC_URL"] = "https://tarun-x1.tailc872b0.ts.net";
-
-        _backendProc = Process.Start(psi);
-        if (_backendProc != null)
-        {
-            _backendProc.BeginOutputReadLine();
-            _backendProc.BeginErrorReadLine();
-            _job.AssignProcess(_backendProc);
-        }
-
-        // Wait briefly for server startup
-        for (int i = 0; i < 40; i++)
-        {
-            if (IsBackendHealthySync()) break;
-            Thread.Sleep(150);
+            ShowBalloon("Ikuzo", $"Connected to {_activeUrl}");
         }
     }
 
-    private static bool IsBackendHealthySync()
+    private void UpdateStatusLabel()
     {
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(450) };
-            var resp = http.GetAsync($"{BaseUrl}/api/health").GetAwaiter().GetResult();
-            return resp.IsSuccessStatusCode;
+            var uri = new Uri(_activeUrl);
+            _statusItem.Text = $"Synced: {uri.Host}:{uri.Port}";
         }
         catch
         {
-            return false;
+            _statusItem.Text = $"Synced: {_activeUrl}";
         }
     }
 
@@ -339,18 +264,26 @@ internal sealed class LogPoseTrayContext : ApplicationContext
         });
     }
 
+    private void ToggleMainWindow()
+    {
+        if (_mainForm != null && !_mainForm.IsDisposed && _mainForm.Visible && _mainForm.WindowState != FormWindowState.Minimized)
+        {
+            _mainForm.Hide();
+            return;
+        }
+        ShowMainWindow();
+    }
+
     private void ShowMainWindow()
     {
         if (_isQuitting) return;
-        EnsureBackendStarted();
 
         if (_mainForm == null || _mainForm.IsDisposed)
         {
-            _mainForm = new LogPoseMainForm(
-                BaseUrl,
+            _mainForm = new IkuzoMainForm(
+                _activeUrl,
                 Path.Combine(_appDataDir, "WebView2"),
-                _appIcon,
-                (title, body) => ShowBalloon(title, body)
+                _appIcon
             );
             _mainForm.FormClosing += (_, e) =>
             {
@@ -374,7 +307,7 @@ internal sealed class LogPoseTrayContext : ApplicationContext
     {
         _trayIcon.BalloonTipTitle = title;
         _trayIcon.BalloonTipText = body;
-        _trayIcon.ShowBalloonTip(3500);
+        _trayIcon.ShowBalloonTip(3000);
     }
 
     private static bool IsAutoStartEnabled()
@@ -402,9 +335,7 @@ internal sealed class LogPoseTrayContext : ApplicationContext
     {
         _isQuitting = true;
         _cts.Cancel();
-        _nudgeTimer.Stop();
-        _nudgeTimer.Dispose();
-        _http.Dispose();
+        _hotkeyWindow?.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
 
@@ -414,37 +345,36 @@ internal sealed class LogPoseTrayContext : ApplicationContext
             _mainForm.Dispose();
         }
 
-        try
-        {
-            if (_backendProc != null && !_backendProc.HasExited)
-            {
-                _backendProc.Kill(true);
-                _backendProc.WaitForExit(1500);
-            }
-        }
-        catch
-        {
-            // JobObject guarantees cleanup
-        }
-
-        _job.Dispose();
         _appIcon.Dispose();
         ExitThread();
     }
 
-    private static Icon CreateLogPoseIcon()
+    internal static Icon CreateIkuzoIcon()
     {
         using var bmp = new Bitmap(64, 64);
         using (var g = Graphics.FromImage(bmp))
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-            using var bg = new SolidBrush(Color.FromArgb(255, 24, 24, 27));
-            g.FillEllipse(bg, 4, 4, 56, 56);
-            using var ring = new Pen(Color.FromArgb(255, 228, 228, 231), 3.5f);
-            g.DrawEllipse(ring, 13, 13, 38, 38);
-            using var dot = new SolidBrush(Color.FromArgb(255, 59, 130, 246));
-            g.FillEllipse(dot, 25, 25, 14, 14);
+            g.Clear(Color.Black);
+
+            // Crimson left slash (#ff2042)
+            using var b1 = new SolidBrush(Color.FromArgb(255, 255, 32, 66));
+            g.FillPolygon(b1, new[]
+            {
+                new PointF(23f, 12f), new PointF(32f, 12f),
+                new PointF(22f, 52f), new PointF(13f, 52f),
+            });
+
+            // Electric Violet right slash (#a855f7)
+            using var b2 = new SolidBrush(Color.FromArgb(255, 168, 85, 247));
+            g.FillPolygon(b2, new[]
+            {
+                new PointF(41f, 12f), new PointF(50f, 12f),
+                new PointF(40f, 52f), new PointF(31f, 52f),
+            });
+
+            using var rim = new Pen(Color.FromArgb(110, 255, 32, 66), 2f);
+            g.DrawRectangle(rim, 2, 2, 59, 59);
         }
         IntPtr hIcon = bmp.GetHicon();
         using var tmp = Icon.FromHandle(hIcon);
@@ -454,40 +384,48 @@ internal sealed class LogPoseTrayContext : ApplicationContext
     }
 }
 
-internal sealed class LogPoseMainForm : Form
+internal sealed class IkuzoMainForm : Form
 {
     private readonly WebView2 _webView;
-    private readonly string _url;
+    private string _url;
     private readonly string _userDataFolder;
-    private readonly Action<string, string> _onNotify;
 
-    public LogPoseMainForm(
-        string url,
-        string userDataFolder,
-        Icon icon,
-        Action<string, string> onNotify
-    )
+    public IkuzoMainForm(string url, string userDataFolder, Icon icon)
     {
         _url = url;
         _userDataFolder = userDataFolder;
-        _onNotify = onNotify;
 
-        Text = "Log Pose";
+        Text = "Ikuzo";
         Icon = icon;
-        Width = 1080;
-        Height = 760;
-        MinimumSize = new Size(440, 560);
+        Width = 1220;
+        Height = 820;
+        MinimumSize = new Size(420, 680);
         StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Color.FromArgb(250, 249, 246);
+        BackColor = Color.Black;
 
-        _webView = new WebView2 { Dock = DockStyle.Fill };
+        _webView = new WebView2
+        {
+            Dock = DockStyle.Fill,
+            DefaultBackgroundColor = Color.Black,
+        };
         Controls.Add(_webView);
 
+        HandleCreated += (_, _) => NativeMethods.SetImmersiveDarkMode(Handle, true);
         Load += async (_, _) => await InitWebViewAsync();
+    }
+
+    public void NavigateTo(string url)
+    {
+        _url = url;
+        if (_webView.CoreWebView2 != null)
+        {
+            _webView.CoreWebView2.Navigate(_url);
+        }
     }
 
     private async Task InitWebViewAsync()
     {
+        NativeMethods.SetImmersiveDarkMode(Handle, true);
         Directory.CreateDirectory(_userDataFolder);
         var env = await CoreWebView2Environment.CreateAsync(null, _userDataFolder);
         await _webView.EnsureCoreWebView2Async(env);
@@ -495,73 +433,42 @@ internal sealed class LogPoseMainForm : Form
         _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
         _webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
         _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
-        _webView.CoreWebView2.WebMessageReceived += (_, e) =>
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(e.WebMessageAsJson);
-                var root = doc.RootElement;
-                string? type = root.TryGetProperty("type", out var t) ? t.GetString() : null;
-                if (type == "themeChanged")
-                {
-                    bool dark = root.TryGetProperty("mode", out var m) && m.GetString() == "dark";
-                    NativeMethods.SetImmersiveDarkMode(Handle, dark);
-                    BackColor = dark ? Color.FromArgb(19, 19, 22) : Color.FromArgb(250, 249, 246);
-                }
-                else if (type == "notify")
-                {
-                    string title = root.TryGetProperty("title", out var ti) ? ti.GetString() ?? "Log Pose" : "Log Pose";
-                    string body = root.TryGetProperty("body", out var bo) ? bo.GetString() ?? "" : "";
-                    _onNotify(title, body);
-                }
-            }
-            catch
-            {
-                // ignore malformed message
-            }
-        };
-
+        _webView.CoreWebView2.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Dark;
         _webView.CoreWebView2.Navigate(_url);
     }
 }
 
-internal sealed class JobObject : IDisposable
+internal sealed class HotkeyWindow : NativeWindow, IDisposable
 {
-    private IntPtr _handle;
+    private const int WM_HOTKEY = 0x0312;
+    private const int HOTKEY_ID = 0x494B; // "IK"
+    private const uint MOD_ALT = 0x0001;
+    private const uint MOD_CONTROL = 0x0002;
+    private const uint VK_I = 0x49;
 
-    public JobObject()
+    private readonly Action _onTrigger;
+
+    public HotkeyWindow(Action onTrigger)
     {
-        _handle = NativeMethods.CreateJobObject(IntPtr.Zero, null);
-        var info = new NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-        info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        int length = Marshal.SizeOf(typeof(NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
-        IntPtr ptr = Marshal.AllocHGlobal(length);
-        try
-        {
-            Marshal.StructureToPtr(info, ptr, false);
-            NativeMethods.SetInformationJobObject(_handle, 9, ptr, (uint)length);
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(ptr);
-        }
+        _onTrigger = onTrigger;
+        CreateHandle(new CreateParams());
+        NativeMethods.RegisterHotKey(Handle, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_I);
     }
 
-    public void AssignProcess(Process process)
+    protected override void WndProc(ref Message m)
     {
-        if (_handle != IntPtr.Zero)
+        if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID)
         {
-            NativeMethods.AssignProcessToJobObject(_handle, process.Handle);
+            _onTrigger();
+            return;
         }
+        base.WndProc(ref m);
     }
 
     public void Dispose()
     {
-        if (_handle != IntPtr.Zero)
-        {
-            NativeMethods.CloseHandle(_handle);
-            _handle = IntPtr.Zero;
-        }
+        try { NativeMethods.UnregisterHotKey(Handle, HOTKEY_ID); } catch { }
+        DestroyHandle();
     }
 }
 
@@ -570,6 +477,12 @@ internal static class NativeMethods
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern bool DestroyIcon(IntPtr hIcon);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
@@ -577,58 +490,7 @@ internal static class NativeMethods
     {
         int val = enabled ? 1 : 0;
         _ = DwmSetWindowAttribute(hwnd, 20, ref val, sizeof(int));
-    }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    internal static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string? lpName);
-
-    [DllImport("kernel32.dll")]
-    internal static extern bool SetInformationJobObject(
-        IntPtr hJob,
-        int infoType,
-        IntPtr lpJobObjectInfo,
-        uint cbJobObjectInfoLength
-    );
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    internal static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    internal static extern bool CloseHandle(IntPtr hObject);
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct JOBOBJECT_BASIC_LIMIT_INFORMATION
-    {
-        public long PerProcessUserTimeLimit;
-        public long PerJobUserTimeLimit;
-        public uint LimitFlags;
-        public UIntPtr MinimumWorkingSetSize;
-        public UIntPtr MaximumWorkingSetSize;
-        public uint ActiveProcessLimit;
-        public UIntPtr Affinity;
-        public uint PriorityClass;
-        public uint SchedulingClass;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct IO_COUNTERS
-    {
-        public ulong ReadOperationCount;
-        public ulong WriteOperationCount;
-        public ulong OtherOperationCount;
-        public ulong ReadTransferCount;
-        public ulong WriteTransferCount;
-        public ulong OtherTransferCount;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-    {
-        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
-        public IO_COUNTERS IoInfo;
-        public UIntPtr ProcessMemoryLimit;
-        public UIntPtr JobMemoryLimit;
-        public UIntPtr PeakProcessMemoryUsed;
-        public UIntPtr PeakJobMemoryUsed;
+        int border = 0x00000000; // pure OLED black title/caption
+        _ = DwmSetWindowAttribute(hwnd, 35, ref border, sizeof(int));
     }
 }

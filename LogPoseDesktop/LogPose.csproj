@@ -5,9 +5,10 @@
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <AssemblyName>LogPose</AssemblyName>
-    <RootNamespace>LogPoseDesktop</RootNamespace>
+    <AssemblyName>Ikuzo</AssemblyName>
+    <RootNamespace>IkuzoDesktop</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>Ikuzo.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
