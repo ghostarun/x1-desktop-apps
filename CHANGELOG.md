@@ -12,11 +12,22 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
-## [ZeroFrameDesktop 7.5.0] — 2026-12-16 *(Core Gate — Local Release Candidate)*
+## [ZeroFrameDesktop 7.6.0-canary.2] — 2026-12-16 *(Canary Branch `exp/hallucination` — Side-by-Side Isolated Canary Host)*
 
-**Matching controller/studio release:** `zeroframe` `v7.5.0`
+**Matching controller/studio release:** `zeroframe` `exp/hallucination` (`v7.6.0-canary.2`)
 
-### Fixed
+### Added & Fixed
+- **Isolated Side-by-Side Canary Channel (`Program.cs`):** Added `canary.channel` marker detection running Canary cleanly alongside `v7.5.0-stable` on dedicated port `4412`, isolated mutex/IPC pipe/startup registry key, `%LOCALAPPDATA%\ZeroFrame-Canary` data directory, and one-time DB seeding from stable.
+- **Read-Only Stable VOD Library Isolation (`Program.cs`):** Injected `ZEROFRAME_CHANNEL=canary`, `ZEROFRAME_OUTPUT_ROOT=%LOCALAPPDATA%\ZeroFrame-Canary\exports`, and `ZEROFRAME_CACHE_ROOT=%LOCALAPPDATA%\ZeroFrame-Canary\cache` into the Canary controller child process so Canary never writes outputs/caches into or deletes VODs from the stable clips folder.
+
+---
+
+## [ZeroFrameDesktop 7.5.0] — 2026-12-16 *(Core Gate — Tagged `zeroframe-v7.5.0-stable`)*
+
+**Git tag:** `zeroframe-v7.5.0-stable` · **Matching controller/studio release:** `zeroframe` `v7.5.0-stable`
+
+### Added & Fixed
+- **Synthesized Capture Feedback Chimes & Optional Toasts (`Program.cs`):** Added lightweight synthesized audio chimes (`rec_start`, `rec_stop`, `clip_saved`, `warning`) and optional Windows tray notifications wired to SSE capture lifecycle events with instant settings opt-out.
 - **Honest Game FPS & True 1% Low (`TelemetryService.cs`):** Stopped falling back to OBS's `60 fps` canvas rate as game FPS when RTSS is absent; `fps_sessions` now persists genuine RTSS game telemetry only and computes `1% Low FPS = 1000 / P99(frametime_ms)` from actual frametime samples rather than the 5th percentile of per-poll FPS averages.
 - **Actionable Cold-Start Splash Recovery (`Program.cs`):** Splash timeout screen now displays the last 8 lines of `controller.log`, wires **`Retry Connection`** through `EnsureBackendStarted()` + `WaitAndNavigateAsync()` (instead of raw `window.location.href`), and adds an **`Open Log Folder`** button.
 
