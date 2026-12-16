@@ -298,11 +298,11 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             _hotkeyWindow = new HotkeyMessageWindow(OnGlobalHotkeyPressed, msg => AppendControllerLog("HOTKEY", msg));
         }
 
-        // Native WinMM microphone vocal emotion detector (only opens audio device when enabled AND game is active — B12)
-        _micMonitor = new MicHypeMonitor((kind, peakDb, baselineDb, deltaDb, durationMs, burstCount, clipRatio, confidence) =>
-            _ = SendMicHypeEventAsync(kind, peakDb, baselineDb, deltaDb, durationMs, burstCount, clipRatio, confidence)
-        );
-        _micMonitor.SetEnabled(_micHypeItem.Checked);
+        // Native WinMM microphone vocal emotion detector (only opens audio device when enabled AND game is active — B12;
+        // disabled in Canary unless ZEROFRAME_CANARY_MIC=1 is explicitly set so Canary never touches the live mic).
+        bool allowMicMonitor = !Program.IsCanary || string.Equals(Environment.GetEnvironmentVariable("ZEROFRAME_CANARY_MIC"), "1", StringComparison.Ordinal);
+        _micMonitor = new MicHypeMonitor(evt => _ = SendMicHypeEventAsync(evt));
+        _micMonitor.SetEnabled(allowMicMonitor && _micHypeItem.Checked);
 
         StartIpcListener();
         // Start backend asynchronously so tray UI never freezes at startup
@@ -852,15 +852,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         }
     }
 
-    private async Task SendMicHypeEventAsync(
-        string kind,
-        double peakDb,
-        double baselineDb,
-        double deltaDb,
-        int durationMs,
-        int burstCount,
-        double clipRatio,
-        double confidence)
+    private async Task SendMicHypeEventAsync(VocalDspEvent evt)
     {
         try
         {
@@ -876,15 +868,20 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
 
             string payload = JsonSerializer.Serialize(new
             {
-                kind,
-                peakDb = Math.Round(peakDb, 1),
-                baselineDb = Math.Round(baselineDb, 1),
-                deltaDb = Math.Round(deltaDb, 1),
-                durationMs,
-                burstCount,
-                clipRatio = Math.Round(clipRatio, 4),
-                confidence = Math.Round(confidence, 2),
-                source = "winmm_vocal_dsp"
+                kind = evt.Kind,
+                peakDb = Math.Round(evt.PeakDb, 1),
+                baselineDb = Math.Round(evt.BaselineDb, 1),
+                speechAnchorDb = Math.Round(evt.SpeechAnchorDb, 1),
+                deltaDb = Math.Round(evt.DeltaOverSpeechDb, 1),
+                durationMs = evt.DurationMs,
+                burstCount = evt.BurstCount,
+                clipRatio = Math.Round(evt.ClipRatio, 4),
+                intermittency = Math.Round(evt.Intermittency, 3),
+                voicingRatio = Math.Round(evt.VoicingRatio, 3),
+                confidence = Math.Round(evt.Confidence, 2),
+                eventStartUtc = evt.EventStartUtc.ToString("O"),
+                peakUtc = evt.PeakUtc.ToString("O"),
+                source = "winmm_vocal_dsp_v2"
             });
             using var content = new StringContent(payload, Encoding.UTF8, "application/json");
             var resp = await _http.PostAsync($"{BaseUrl}/api/capture/hype-event", content);
@@ -893,8 +890,8 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
                 string body = await resp.Content.ReadAsStringAsync();
                 if (body.Contains("\"action\":\"scheduled\""))
                 {
-                    string tag = kind == "laugh" ? "Laugh" : kind == "rage" ? "Rage" : "Hype";
-                    ShowBalloon("ZeroFrame", $"{tag} detected (+{deltaDb:F0} dB) — marking clip.");
+                    string tag = evt.Kind == "laugh" ? "Laugh" : evt.Kind == "rage" ? "Rage" : "Hype";
+                    ShowBalloon("ZeroFrame", $"{tag} detected (+{evt.DeltaOverSpeechDb:F0} dB) — marking clip.");
                 }
             }
         }
@@ -1561,48 +1558,416 @@ internal sealed class ZeroFrameStudioForm : Form
     }
 }
 
-internal sealed class MicHypeMonitor : IDisposable
+internal sealed record VocalDspEvent(
+    string Kind,
+    double PeakDb,
+    double BaselineDb,
+    double SpeechAnchorDb,
+    double DeltaOverSpeechDb,
+    int DurationMs,
+    int BurstCount,
+    double ClipRatio,
+    double Intermittency,
+    double VoicingRatio,
+    double Confidence,
+    DateTime EventStartUtc,
+    DateTime PeakUtc
+);
+
+internal sealed class BiquadDsp
 {
-    private const int SampleRate = 16000;
-    private const int ChunkMs = 100;
-    private const int SubFrameMs = 20;
-    private const int SubFrameSamples = SampleRate * SubFrameMs / 1000; // 320 samples
-    private const int SamplesPerChunk = SampleRate * ChunkMs / 1000;
-    private const int BufferCount = 3;
-    private const uint CallbackFunction = 0x00030000;
-    private const uint WimData = 0x3C0;
+    private double _x1, _x2, _y1, _y2;
+    private readonly double _b0, _b1, _b2, _a1, _a2;
+
+    public BiquadDsp(bool highpass, double cutoffHz, int sampleRate, double q = 0.7071067811865476)
+    {
+        double w0 = 2.0 * Math.PI * Math.Clamp(cutoffHz, 20.0, sampleRate * 0.45) / sampleRate;
+        double cosW0 = Math.Cos(w0);
+        double alpha = Math.Sin(w0) / (2.0 * q);
+        double a0 = 1.0 + alpha;
+        if (highpass)
+        {
+            _b0 = (1.0 + cosW0) / 2.0 / a0;
+            _b1 = -(1.0 + cosW0) / a0;
+            _b2 = (1.0 + cosW0) / 2.0 / a0;
+        }
+        else
+        {
+            _b0 = (1.0 - cosW0) / 2.0 / a0;
+            _b1 = (1.0 - cosW0) / a0;
+            _b2 = (1.0 - cosW0) / 2.0 / a0;
+        }
+        _a1 = (-2.0 * cosW0) / a0;
+        _a2 = (1.0 - alpha) / a0;
+    }
+
+    public double Process(double x)
+    {
+        double y = _b0 * x + _b1 * _x1 + _b2 * _x2 - _a1 * _y1 - _a2 * _y2;
+        _x2 = _x1;
+        _x1 = x;
+        _y2 = _y1;
+        _y1 = y;
+        return y;
+    }
+
+    public void Reset()
+    {
+        _x1 = _x2 = _y1 = _y2 = 0;
+    }
+}
+
+/// <summary>
+/// Pure, deterministic scalar C# Engine A DSP core (zero native handle coupling, unit-testable via recorded PCM).
+/// Uses a 180-3800 Hz vocal bandpass, 40ms pitch/voicing window (20ms hop), active speech-level anchor
+/// (fixing talk-as-laugh on gated mics), voicing-intermittency laugh scoring, and exact eventStartUtc timestamps.
+/// </summary>
+internal sealed class VocalDspCore
+{
+    public const int SampleRate = 16000;
+    public const int HopMs = 20;
+    public const int HopSamples = SampleRate * HopMs / 1000; // 320
+    public const int PitchWinSamples = HopSamples * 2;        // 640 (40ms -> >=3.4 periods @ 85Hz)
 
     private readonly struct SubFrame
     {
         public double RmsDb { get; init; }
-        public double PeakDb { get; init; }
-        public double ClipRatio { get; init; }
+        public double RawPeakDb { get; init; }
+        public double RawClipRatio { get; init; }
         public double Zcr { get; init; }
+        public bool Voiced { get; init; }
+        public DateTime Utc { get; init; }
     }
 
-    // (kind, peakDb, baselineDb, deltaDb, durationMs, burstCount, clipRatio, confidence)
-    private readonly Action<string, double, double, double, int, int, double, double> _onVocalEvent;
-    private readonly double[] _baselineRing = new double[1000]; // 20s rolling floor @ 20ms frames
-    private readonly List<SubFrame> _eventFrames = new(80);
-    private int _ringIdx;
-    private int _ringCount;
+    private readonly BiquadDsp _hpf = new(true, 95.0, SampleRate);
+    private readonly BiquadDsp _lpf = new(false, 3800.0, SampleRate);
+    private readonly double[] _prevHopFiltered = new double[HopSamples];
+    private readonly double[] _pitchBuf = new double[PitchWinSamples];
+    private readonly double[] _noiseRing = new double[500];
+    private readonly double[] _speechRing = new double[600];
+    private readonly List<SubFrame> _eventFrames = new(90);
+
+    private int _noiseIdx, _noiseCount;
+    private int _speechIdx, _speechCount;
     private int _quietBridgeFrames;
-    private readonly object _deviceLock = new();
     private DateTime _lastFiredUtc = DateTime.MinValue;
+
+    public void Reset()
+    {
+        _hpf.Reset();
+        _lpf.Reset();
+        Array.Clear(_prevHopFiltered);
+        Array.Clear(_pitchBuf);
+        Array.Clear(_noiseRing);
+        Array.Clear(_speechRing);
+        _eventFrames.Clear();
+        _noiseIdx = _noiseCount = 0;
+        _speechIdx = _speechCount = 0;
+        _quietBridgeFrames = 0;
+        _lastFiredUtc = DateTime.MinValue;
+    }
+
+    public VocalDspEvent? FeedHop(ReadOnlySpan<short> hopPcm, DateTime frameUtc)
+    {
+        if (hopPcm.Length < HopSamples) return null;
+
+        double sumSq = 0;
+        int rawMaxAbs = 0;
+        int rawClipped = 0;
+        int zc = 0;
+        int prevSign = 0;
+
+        // Shift previous 20ms hop into first half of 40ms pitch window
+        Array.Copy(_prevHopFiltered, 0, _pitchBuf, 0, HopSamples);
+
+        for (int i = 0; i < HopSamples; i++)
+        {
+            short raw = hopPcm[i];
+            int absRaw = raw < 0 ? -raw : raw;
+            if (absRaw > rawMaxAbs) rawMaxAbs = absRaw;
+            if (absRaw >= 30500) rawClipped++;
+
+            double norm = raw / 32768.0;
+            double v = _lpf.Process(_hpf.Process(norm));
+            _prevHopFiltered[i] = v;
+            _pitchBuf[HopSamples + i] = v;
+
+            sumSq += v * v;
+            int sign = v >= 0 ? 1 : -1;
+            if (i > 0 && sign != prevSign && Math.Abs(v) > 0.008) zc++;
+            prevSign = sign;
+        }
+
+        double rms = Math.Sqrt(sumSq / HopSamples);
+        double rawPeak = rawMaxAbs / 32768.0;
+        double rmsDb = rms > 1e-6 ? 20.0 * Math.Log10(rms) : -96.0;
+        double rawPeakDb = rawPeak > 1e-6 ? 20.0 * Math.Log10(rawPeak) : -96.0;
+        double voicing = rmsDb > -44.0 ? ComputeVoicing40Ms(_pitchBuf) : 0.0;
+
+        var sf = new SubFrame
+        {
+            RmsDb = rmsDb,
+            RawPeakDb = rawPeakDb,
+            RawClipRatio = (double)rawClipped / HopSamples,
+            Zcr = (double)zc / HopSamples,
+            Voiced = voicing >= 0.34,
+            Utc = frameUtc
+        };
+
+        double noiseFloor = ComputePercentile(_noiseRing, _noiseCount, 0.25, -64.0, -32.0);
+        double speechAnchor = _speechCount >= 25
+            ? ComputePercentile(_speechRing, _speechCount, 0.55, -32.0, -14.0)
+            : -24.0;
+
+        double entryDb = Math.Max(-26.0, speechAnchor + 3.5);
+        bool elevated = rmsDb >= entryDb;
+
+        if (elevated)
+        {
+            _eventFrames.Add(sf);
+            _quietBridgeFrames = 0;
+            if (_eventFrames.Count >= 85)
+            {
+                return EvaluateSegment(noiseFloor, speechAnchor);
+            }
+        }
+        else if (_eventFrames.Count > 0)
+        {
+            _quietBridgeFrames++;
+            _eventFrames.Add(sf);
+            if (_quietBridgeFrames > 13)
+            {
+                int trimEnd = Math.Max(0, _eventFrames.Count - _quietBridgeFrames);
+                if (trimEnd < _eventFrames.Count)
+                {
+                    _eventFrames.RemoveRange(trimEnd, _eventFrames.Count - trimEnd);
+                }
+                return EvaluateSegment(noiseFloor, speechAnchor);
+            }
+        }
+        else
+        {
+            if (rmsDb > -80.0)
+            {
+                _noiseRing[_noiseIdx] = rmsDb;
+                _noiseIdx = (_noiseIdx + 1) % _noiseRing.Length;
+                if (_noiseCount < _noiseRing.Length) _noiseCount++;
+            }
+            if (rmsDb >= -34.0 && sf.Voiced)
+            {
+                _speechRing[_speechIdx] = rmsDb;
+                _speechIdx = (_speechIdx + 1) % _speechRing.Length;
+                if (_speechCount < _speechRing.Length) _speechCount++;
+            }
+        }
+
+        return null;
+    }
+
+    private VocalDspEvent? EvaluateSegment(double noiseFloor, double speechAnchor)
+    {
+        int count = _eventFrames.Count;
+        int durMs = count * HopMs;
+        if (durMs < 200 || count == 0)
+        {
+            _eventFrames.Clear();
+            _quietBridgeFrames = 0;
+            return null;
+        }
+
+        DateTime eventStartUtc = _eventFrames[0].Utc;
+        DateTime peakUtc = eventStartUtc;
+
+        double maxPeakDb = -96;
+        double maxRmsDb = -96;
+        double sumRmsDb = 0;
+        double sumClip = 0;
+        double maxClip = 0;
+        double sumZcr = 0;
+        int voicedFrames = 0;
+        int voicedTransitions = 0;
+        int sustainedHighFrames = 0;
+
+        for (int i = 0; i < count; i++)
+        {
+            var f = _eventFrames[i];
+            if (f.RawPeakDb > maxPeakDb) maxPeakDb = f.RawPeakDb;
+            if (f.RmsDb > maxRmsDb)
+            {
+                maxRmsDb = f.RmsDb;
+                peakUtc = f.Utc;
+            }
+            sumRmsDb += f.RmsDb;
+            sumClip += f.RawClipRatio;
+            if (f.RawClipRatio > maxClip) maxClip = f.RawClipRatio;
+            sumZcr += f.Zcr;
+            if (f.Voiced) voicedFrames++;
+            if (i > 0 && f.Voiced != _eventFrames[i - 1].Voiced) voicedTransitions++;
+            if (f.RmsDb >= speechAnchor + 7.0) sustainedHighFrames++;
+        }
+
+        double avgRmsDb = sumRmsDb / count;
+        double avgClip = sumClip / count;
+        double avgZcr = sumZcr / count;
+        double deltaOverSpeech = maxRmsDb - speechAnchor;
+        double avgDeltaOverSpeech = avgRmsDb - speechAnchor;
+        int sustainedHighMs = sustainedHighFrames * HopMs;
+        double voicingRatio = (double)voicedFrames / count;
+        double intermittency = count > 2 ? (double)voicedTransitions / (count - 1) : 0.0;
+
+        var peakIdx = new List<int>(12);
+        double burstFloor = speechAnchor + 2.0;
+        for (int i = 1; i < count - 1; i++)
+        {
+            double prev = _eventFrames[i - 1].RmsDb;
+            double cur = _eventFrames[i].RmsDb;
+            double next = _eventFrames[i + 1].RmsDb;
+            if (cur >= prev && cur > next && cur >= burstFloor)
+            {
+                if (peakIdx.Count == 0) peakIdx.Add(i);
+                else
+                {
+                    int last = peakIdx[^1];
+                    int gapMs = (i - last) * HopMs;
+                    if (gapMs >= 80)
+                    {
+                        double trough = cur;
+                        for (int k = last; k <= i; k++)
+                        {
+                            if (_eventFrames[k].RmsDb < trough) trough = _eventFrames[k].RmsDb;
+                        }
+                        if (Math.Min(_eventFrames[last].RmsDb, cur) - trough >= 4.8) peakIdx.Add(i);
+                        else if (cur > _eventFrames[last].RmsDb) peakIdx[^1] = i;
+                    }
+                    else if (cur > _eventFrames[last].RmsDb) peakIdx[^1] = i;
+                }
+            }
+        }
+
+        int rhythmicGaps = 0;
+        for (int i = 1; i < peakIdx.Count; i++)
+        {
+            int gapMs = (peakIdx[i] - peakIdx[i - 1]) * HopMs;
+            if (gapMs >= 80 && gapMs <= 320) rhythmicGaps++;
+        }
+
+        int burstCount = peakIdx.Count;
+        _eventFrames.Clear();
+        _quietBridgeFrames = 0;
+
+        // 2.5s anti-bounce only (controller handles Replay Buffer cooldown; Full Match drops all distinct moments)
+        if ((eventStartUtc - _lastFiredUtc).TotalSeconds < 2.5) return null;
+        if (voicingRatio < 0.08 && avgClip < 0.04 && sustainedHighMs < 240) return null;
+
+        bool isClippedRage = (avgClip >= 0.025 || maxClip >= 0.09) && maxPeakDb >= -8.5 && deltaOverSpeech >= 6.5 && sustainedHighMs >= 240;
+        bool isSustainedRage = sustainedHighMs >= 440 && avgDeltaOverSpeech >= 6.5 && deltaOverSpeech >= 8.5 && avgZcr >= 0.13 && intermittency < 0.22 && rhythmicGaps < 2;
+        bool isLaugh = burstCount >= 4 && rhythmicGaps >= 3 && durMs >= 500 && deltaOverSpeech >= 4.0 && maxPeakDb >= -18.0 && avgClip < 0.035 && intermittency >= 0.11;
+        bool isHype = deltaOverSpeech >= 8.0 && maxPeakDb >= -14.0 && sustainedHighMs >= 200 && voicingRatio >= 0.22;
+
+        if (!isClippedRage && !isSustainedRage && !isLaugh && !isHype) return null;
+
+        string kind;
+        double confidence;
+        if (isClippedRage || isSustainedRage)
+        {
+            kind = "rage";
+            confidence = Math.Clamp(0.62 + Math.Min(0.18, avgClip * 2.4) + Math.Min(0.14, Math.Max(0, deltaOverSpeech - 7.0) / 18.0), 0.58, 0.94);
+        }
+        else if (isLaugh)
+        {
+            kind = "laugh";
+            confidence = Math.Clamp(0.60 + Math.Min(0.18, (burstCount - 3) * 0.045) + Math.Min(0.12, intermittency * 0.35), 0.58, 0.92);
+        }
+        else
+        {
+            kind = "hype";
+            confidence = Math.Clamp(0.58 + Math.Min(0.26, Math.Max(0, deltaOverSpeech - 7.0) / 16.0), 0.56, 0.92);
+        }
+
+        _lastFiredUtc = eventStartUtc;
+        return new VocalDspEvent(
+            kind,
+            maxPeakDb,
+            noiseFloor,
+            speechAnchor,
+            deltaOverSpeech,
+            durMs,
+            burstCount,
+            avgClip,
+            intermittency,
+            voicingRatio,
+            confidence,
+            eventStartUtc,
+            peakUtc
+        );
+    }
+
+    private static double ComputeVoicing40Ms(double[] buf)
+    {
+        const int minLag = 35;  // ~457 Hz @ 16kHz
+        const int maxLag = 188; // ~85 Hz @ 16kHz
+        double e0 = 0;
+        for (int i = 0; i < buf.Length; i++) e0 += buf[i] * buf[i];
+        if (e0 < 1e-7) return 0;
+
+        double best = 0;
+        for (int lag = minLag; lag <= maxLag; lag += 2)
+        {
+            double dot = 0, eA = 0, eB = 0;
+            int n = buf.Length - lag;
+            for (int i = 0; i < n; i++)
+            {
+                double a = buf[i];
+                double b = buf[i + lag];
+                dot += a * b;
+                eA += a * a;
+                eB += b * b;
+            }
+            double denom = Math.Sqrt(eA * eB);
+            if (denom > 1e-9)
+            {
+                double r = dot / denom;
+                if (r > best) best = r;
+            }
+        }
+        return Math.Clamp(best, 0, 1);
+    }
+
+    private static double ComputePercentile(double[] ring, int count, double p, double minVal, double maxVal)
+    {
+        if (count == 0) return minVal;
+        double[] copy = new double[count];
+        Array.Copy(ring, 0, copy, 0, count);
+        Array.Sort(copy);
+        int idx = Math.Clamp((int)Math.Floor(count * p), 0, count - 1);
+        return Math.Clamp(copy[idx], minVal, maxVal);
+    }
+}
+
+internal sealed class MicHypeMonitor : IDisposable
+{
+    private const int SampleRate = VocalDspCore.SampleRate;
+    private const int ChunkMs = 100;
+    private const int SamplesPerChunk = SampleRate * ChunkMs / 1000;
+    private const int BufferCount = 3;
+    private const uint CallbackEvent = 0x00050000;
+    private const uint WhdrDone = 0x00000001;
+
+    private readonly Action<VocalDspEvent> _onVocalEvent;
+    private readonly VocalDspCore _dsp = new();
+    private readonly object _deviceLock = new();
     private volatile bool _enabled = false;
     private volatile bool _gameActive = false;
     private volatile bool _running = false;
     private volatile bool _disposed;
-
-    private const uint CallbackEvent = 0x00050000;
-    private const uint WhdrDone = 0x00000001;
+    private DateTime _lastBufferUtc = DateTime.UtcNow;
 
     private IntPtr _hWaveIn = IntPtr.Zero;
     private AutoResetEvent? _waveEvent;
     private Thread? _workerThread;
     private readonly List<(GCHandle HeaderHandle, GCHandle DataHandle)> _buffers = new();
 
-    public MicHypeMonitor(Action<string, double, double, double, int, int, double, double> onVocalEvent)
+    public MicHypeMonitor(Action<VocalDspEvent> onVocalEvent)
     {
         _onVocalEvent = onVocalEvent;
     }
@@ -1623,14 +1988,8 @@ internal sealed class MicHypeMonitor : IDisposable
     {
         if (_disposed) return;
         bool shouldRun = _enabled && _gameActive;
-        if (shouldRun && !_running)
-        {
-            Start();
-        }
-        else if (!shouldRun && _running)
-        {
-            Stop();
-        }
+        if (shouldRun && !_running) Start();
+        else if (!shouldRun && _running) Stop();
     }
 
     public void Start()
@@ -1640,9 +1999,12 @@ internal sealed class MicHypeMonitor : IDisposable
             if (_disposed || _running || _hWaveIn != IntPtr.Zero) return;
             try
             {
+                _dsp.Reset();
+                _lastBufferUtc = DateTime.UtcNow;
+
                 var fmt = new NativeMethods.WAVEFORMATEX
                 {
-                    wFormatTag = 1, // PCM
+                    wFormatTag = 1,
                     nChannels = 1,
                     nSamplesPerSec = SampleRate,
                     wBitsPerSample = 16,
@@ -1651,7 +2013,6 @@ internal sealed class MicHypeMonitor : IDisposable
                     cbSize = 0
                 };
 
-                // Use CALLBACK_EVENT + dedicated worker thread (WinMM forbids calling waveInAddBuffer inside CALLBACK_FUNCTION!)
                 _waveEvent = new AutoResetEvent(false);
                 IntPtr eventHandle = _waveEvent.SafeWaitHandle.DangerousGetHandle();
                 uint res = NativeMethods.waveInOpenEvent(out _hWaveIn, uint.MaxValue, ref fmt, eventHandle, IntPtr.Zero, CallbackEvent);
@@ -1706,14 +2067,27 @@ internal sealed class MicHypeMonitor : IDisposable
     private void StopLocked()
     {
         _running = false;
+        // Stop WinMM device FIRST so pending buffers return immediately and worker exits cleanly BEFORE freeing GCHandles!
+        if (_hWaveIn != IntPtr.Zero)
+        {
+            try { NativeMethods.waveInReset(_hWaveIn); } catch { }
+        }
         try { _waveEvent?.Set(); } catch { }
-        try { _workerThread?.Join(500); } catch { }
+        bool joined = true;
+        try
+        {
+            if (_workerThread != null && _workerThread.IsAlive && _workerThread != Thread.CurrentThread)
+            {
+                joined = _workerThread.Join(1500);
+            }
+        }
+        catch { }
         _workerThread = null;
+
         if (_hWaveIn != IntPtr.Zero)
         {
             try
             {
-                NativeMethods.waveInReset(_hWaveIn);
                 int headerSize = Marshal.SizeOf<NativeMethods.WAVEHDR>();
                 foreach (var (hdrHandle, _) in _buffers)
                 {
@@ -1721,18 +2095,20 @@ internal sealed class MicHypeMonitor : IDisposable
                 }
                 NativeMethods.waveInClose(_hWaveIn);
             }
-            catch
-            {
-                // ignore
-            }
+            catch { }
             _hWaveIn = IntPtr.Zero;
         }
         _waveEvent?.Dispose();
         _waveEvent = null;
-        foreach (var (hdrHandle, dataHandle) in _buffers)
+
+        // Only free pinned GCHandles when worker has deterministically exited (prevents native AV on shutdown)
+        if (joined)
         {
-            if (hdrHandle.IsAllocated) hdrHandle.Free();
-            if (dataHandle.IsAllocated) dataHandle.Free();
+            foreach (var (hdrHandle, dataHandle) in _buffers)
+            {
+                if (hdrHandle.IsAllocated) hdrHandle.Free();
+                if (dataHandle.IsAllocated) dataHandle.Free();
+            }
         }
         _buffers.Clear();
     }
@@ -1740,9 +2116,30 @@ internal sealed class MicHypeMonitor : IDisposable
     private void RunAudioLoop()
     {
         int headerSize = Marshal.SizeOf<NativeMethods.WAVEHDR>();
+        short[] hopScratch = new short[VocalDspCore.HopSamples];
+
         while (!_disposed && _running && _waveEvent != null)
         {
-            if (!_waveEvent.WaitOne(250)) continue;
+            if (!_waveEvent.WaitOne(250))
+            {
+                // Device unplug / switch recovery: if silent for >5s while armed, schedule a clean device reopen
+                if (_running && !_disposed && (DateTime.UtcNow - _lastBufferUtc).TotalSeconds >= 5.0)
+                {
+                    _lastBufferUtc = DateTime.UtcNow;
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            Stop();
+                            Thread.Sleep(350);
+                            SyncDeviceState();
+                        }
+                        catch { }
+                    });
+                    break;
+                }
+                continue;
+            }
             if (_disposed || !_running || _hWaveIn == IntPtr.Zero) break;
 
             for (int b = 0; b < _buffers.Count; b++)
@@ -1754,46 +2151,29 @@ internal sealed class MicHypeMonitor : IDisposable
                     var hdr = Marshal.PtrToStructure<NativeMethods.WAVEHDR>(hdrPtr);
                     if ((hdr.dwFlags & WhdrDone) == 0) continue;
 
+                    DateTime chunkEndUtc = DateTime.UtcNow;
+                    _lastBufferUtc = chunkEndUtc;
                     int bytes = (int)hdr.dwBytesRecorded;
-                    if (_enabled && bytes >= SubFrameSamples * 2 && hdr.lpData != IntPtr.Zero)
+                    if (_enabled && bytes >= VocalDspCore.HopSamples * 2 && hdr.lpData != IntPtr.Zero)
                     {
                         int totalSamples = bytes / 2;
-                        int subCount = totalSamples / SubFrameSamples;
+                        int subCount = totalSamples / VocalDspCore.HopSamples;
                         for (int sf = 0; sf < subCount; sf++)
                         {
-                            int start = sf * SubFrameSamples;
-                            double sumSq = 0;
-                            int maxAbs = 0;
-                            int clipped = 0;
-                            int zc = 0;
-                            int prevSign = 0;
-
-                            for (int i = 0; i < SubFrameSamples; i++)
+                            int start = sf * VocalDspCore.HopSamples;
+                            Marshal.Copy(IntPtr.Add(hdr.lpData, start * 2), hopScratch, 0, VocalDspCore.HopSamples);
+                            // Back-date each 20ms hop accurately relative to chunk arrival
+                            int offsetMs = (subCount - 1 - sf) * VocalDspCore.HopMs;
+                            DateTime hopUtc = chunkEndUtc.AddMilliseconds(-offsetMs);
+                            var evt = _dsp.FeedHop(hopScratch, hopUtc);
+                            if (evt != null)
                             {
-                                short s = Marshal.ReadInt16(hdr.lpData, (start + i) * 2);
-                                int abs = s < 0 ? -s : s;
-                                double norm = s / 32768.0;
-                                sumSq += norm * norm;
-                                if (abs > maxAbs) maxAbs = abs;
-                                if (abs >= 30500) clipped++;
-                                int sign = s >= 0 ? 1 : -1;
-                                if (i > 0 && sign != prevSign && abs > 220) zc++;
-                                prevSign = sign;
+                                _onVocalEvent(evt);
                             }
-
-                            double rms = Math.Sqrt(sumSq / SubFrameSamples);
-                            double peak = maxAbs / 32768.0;
-                            ProcessSubFrame(new SubFrame
-                            {
-                                RmsDb = rms > 1e-6 ? 20.0 * Math.Log10(rms) : -96.0,
-                                PeakDb = peak > 1e-6 ? 20.0 * Math.Log10(peak) : -96.0,
-                                ClipRatio = (double)clipped / SubFrameSamples,
-                                Zcr = (double)zc / SubFrameSamples
-                            });
                         }
                     }
 
-                    if (!_disposed && _hWaveIn != IntPtr.Zero)
+                    if (!_disposed && _running && _hWaveIn != IntPtr.Zero)
                     {
                         NativeMethods.waveInAddBuffer(_hWaveIn, hdrPtr, (uint)headerSize);
                     }
@@ -1804,175 +2184,6 @@ internal sealed class MicHypeMonitor : IDisposable
                 }
             }
         }
-    }
-
-    private void ProcessSubFrame(SubFrame frame)
-    {
-        double baseline = ComputeBaselineDb();
-        double delta = frame.RmsDb - baseline;
-        bool elevated = _ringCount >= 180 && frame.RmsDb >= -26.0 && delta >= 10.0;
-
-        if (elevated)
-        {
-            _eventFrames.Add(frame);
-            _quietBridgeFrames = 0;
-            // Cap segment analysis at 1.6s (80 frames) so long laughs/rages emit promptly
-            if (_eventFrames.Count >= 80)
-            {
-                EvaluateAndEmitSegment(baseline);
-            }
-        }
-        else if (_eventFrames.Count > 0)
-        {
-            _quietBridgeFrames++;
-            _eventFrames.Add(frame);
-            // Bridge up to 240ms (12 frames) between laugh syllables ("ha - ha - ha")
-            if (_quietBridgeFrames > 12)
-            {
-                int trimEnd = Math.Max(0, _eventFrames.Count - _quietBridgeFrames);
-                if (trimEnd < _eventFrames.Count)
-                {
-                    _eventFrames.RemoveRange(trimEnd, _eventFrames.Count - trimEnd);
-                }
-                EvaluateAndEmitSegment(baseline);
-            }
-        }
-        else
-        {
-            _baselineRing[_ringIdx] = frame.RmsDb;
-            _ringIdx = (_ringIdx + 1) % _baselineRing.Length;
-            if (_ringCount < _baselineRing.Length) _ringCount++;
-        }
-    }
-
-    private void EvaluateAndEmitSegment(double baseline)
-    {
-        int count = _eventFrames.Count;
-        int durMs = count * SubFrameMs;
-        if (durMs < 200 || (DateTime.UtcNow - _lastFiredUtc).TotalSeconds < 10)
-        {
-            _eventFrames.Clear();
-            _quietBridgeFrames = 0;
-            return;
-        }
-
-        double maxPeakDb = -96;
-        double maxRmsDb = -96;
-        double sumRmsDb = 0;
-        double sumClip = 0;
-        double maxClip = 0;
-        double sumZcr = 0;
-        int sustainedHighFrames = 0;
-
-        for (int i = 0; i < count; i++)
-        {
-            var f = _eventFrames[i];
-            if (f.PeakDb > maxPeakDb) maxPeakDb = f.PeakDb;
-            if (f.RmsDb > maxRmsDb) maxRmsDb = f.RmsDb;
-            sumRmsDb += f.RmsDb;
-            sumClip += f.ClipRatio;
-            if (f.ClipRatio > maxClip) maxClip = f.ClipRatio;
-            sumZcr += f.Zcr;
-            if (f.RmsDb >= baseline + 12.0) sustainedHighFrames++;
-        }
-
-        double avgRmsDb = sumRmsDb / count;
-        double avgClip = sumClip / count;
-        double avgZcr = sumZcr / count;
-        double maxDeltaDb = maxRmsDb - baseline;
-        double avgDeltaDb = avgRmsDb - baseline;
-        int sustainedHighMs = sustainedHighFrames * SubFrameMs;
-
-        // Count rhythmic syllabic energy peaks (80-340ms spacing with >= 4.5dB trough depth)
-        var peakIdx = new List<int>(12);
-        for (int i = 1; i < count - 1; i++)
-        {
-            double prev = _eventFrames[i - 1].RmsDb;
-            double cur = _eventFrames[i].RmsDb;
-            double next = _eventFrames[i + 1].RmsDb;
-            if (cur >= prev && cur > next && cur >= baseline + 9.0)
-            {
-                if (peakIdx.Count == 0)
-                {
-                    peakIdx.Add(i);
-                }
-                else
-                {
-                    int last = peakIdx[^1];
-                    int gapMs = (i - last) * SubFrameMs;
-                    if (gapMs >= 80)
-                    {
-                        double trough = cur;
-                        for (int k = last; k <= i; k++)
-                        {
-                            if (_eventFrames[k].RmsDb < trough) trough = _eventFrames[k].RmsDb;
-                        }
-                        if (Math.Min(_eventFrames[last].RmsDb, cur) - trough >= 4.5)
-                        {
-                            peakIdx.Add(i);
-                        }
-                        else if (cur > _eventFrames[last].RmsDb)
-                        {
-                            peakIdx[^1] = i;
-                        }
-                    }
-                    else if (cur > _eventFrames[last].RmsDb)
-                    {
-                        peakIdx[^1] = i;
-                    }
-                }
-            }
-        }
-
-        int rhythmicGaps = 0;
-        for (int i = 1; i < peakIdx.Count; i++)
-        {
-            int gapMs = (peakIdx[i] - peakIdx[i - 1]) * SubFrameMs;
-            if (gapMs >= 80 && gapMs <= 340) rhythmicGaps++;
-        }
-
-        int burstCount = peakIdx.Count;
-        bool isClippedRage = (avgClip >= 0.03 || maxClip >= 0.09) && maxPeakDb >= -9.5 && sustainedHighMs >= 260;
-        bool isSustainedRage = sustainedHighMs >= 480 && avgDeltaDb >= 15.0 && avgZcr >= 0.14 && rhythmicGaps < 2;
-        bool isLaugh = burstCount >= 3 && rhythmicGaps >= 2 && durMs >= 420 && avgClip < 0.035 && maxDeltaDb >= 10.0 && maxPeakDb >= -20.0;
-        bool isHype = maxDeltaDb >= 14.0 && maxPeakDb >= -18.0 && durMs >= 200;
-
-        _eventFrames.Clear();
-        _quietBridgeFrames = 0;
-
-        if (!isClippedRage && !isSustainedRage && !isLaugh && !isHype)
-        {
-            return;
-        }
-
-        string kind;
-        double confidence;
-        if (isClippedRage || isSustainedRage)
-        {
-            kind = "rage";
-            confidence = Math.Clamp(0.75 + Math.Min(0.14, avgClip * 2.5) + Math.Min(0.09, (maxDeltaDb - 12.0) / 100.0), 0.72, 0.98);
-        }
-        else if (isLaugh)
-        {
-            kind = "laugh";
-            confidence = Math.Clamp(0.74 + Math.Min(0.21, burstCount * 0.045), 0.72, 0.97);
-        }
-        else
-        {
-            kind = "hype";
-            confidence = Math.Clamp(0.72 + Math.Min(0.22, (maxDeltaDb - 12.0) / 50.0), 0.70, 0.96);
-        }
-
-        _lastFiredUtc = DateTime.UtcNow;
-        _onVocalEvent(kind, maxPeakDb, baseline, maxDeltaDb, durMs, burstCount, avgClip, confidence);
-    }
-
-    private double ComputeBaselineDb()
-    {
-        if (_ringCount == 0) return -52.0;
-        double sum = 0;
-        for (int i = 0; i < _ringCount; i++) sum += _baselineRing[i];
-        return Math.Clamp(sum / _ringCount, -58.0, -24.0);
     }
 
     public void Dispose()

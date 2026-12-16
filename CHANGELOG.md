@@ -12,6 +12,16 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 7.6.0-canary.4] — 2026-12-16 *(Canary Branch `exp/hallucination` — Engine A Live Vocal DSP v2 & Device Safety)*
+
+**Matching controller/studio release:** `zeroframe` `exp/hallucination` (`v7.6.0-canary.4`)
+
+### Added & Fixed
+- **Pure Testable `VocalDspCore` (`Program.cs`):** Upgraded `MicHypeMonitor` with a 95–3800 Hz Butterworth vocal bandpass, 40 ms pitch/voicing window (`20 ms` hop), active voiced speech-level anchor, voicing-intermittency laugh gate, and exact `eventStartUtc` / `peakUtc` timestamp reporting (fixing P0-1's 8–10s late marker lag).
+- **Canary & WinMM Lifecycle Hardening (`Program.cs`):** Gated live mic monitoring behind `!Program.IsCanary || ZEROFRAME_CANARY_MIC=1`, reset DSP state on `Start()`, hardened `StopLocked()` to stop WinMM & join worker deterministically before freeing pinned `GCHandle` buffers, and added 5s stall recovery for headset unplug/switch events.
+
+---
+
 ## [ZeroFrameDesktop 7.6.0-canary.3] — 2026-12-16 *(Canary Branch `exp/hallucination` — Canary Hotkey & Tray Isolation Lockdown)*
 
 **Matching controller/studio release:** `zeroframe` `exp/hallucination` (`v7.6.0-canary.3`)
