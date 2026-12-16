@@ -12,6 +12,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [ZeroFrameDesktop 7.6.0-canary.3] — 2026-12-16 *(Canary Branch `exp/hallucination` — Canary Hotkey & Tray Isolation Lockdown)*
+
+**Matching controller/studio release:** `zeroframe` `exp/hallucination` (`v7.6.0-canary.3`)
+
+### Fixed
+- **Zero Hotkey Stealing in Canary (`Program.cs`):** Gated Win32 global hotkey registration (`F8`/`F9`/`F10`) behind `!Program.IsCanary` so Canary never competes with or intercepts stable ZeroFrame's live capture hotkeys, and updated the Canary tray tooltip to **`ZeroFrame Canary — Read-Only Preview`**.
+
+---
+
 ## [ZeroFrameDesktop 7.6.0-canary.2] — 2026-12-16 *(Canary Branch `exp/hallucination` — Side-by-Side Isolated Canary Host)*
 
 **Matching controller/studio release:** `zeroframe` `exp/hallucination` (`v7.6.0-canary.2`)

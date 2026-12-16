@@ -83,7 +83,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     private readonly ToolStripMenuItem _micHypeItem;
     private readonly ToolStripMenuItem _gameBoostItem;
     private readonly ToolStripMenuItem _widgetItem;
-    private readonly HotkeyMessageWindow _hotkeyWindow;
+    private readonly HotkeyMessageWindow? _hotkeyWindow;
     private readonly MicHypeMonitor _micMonitor;
     private readonly SharedRtssReader _rtssReader;
     private readonly ZeroFramePerfLogger _perfLogger;
@@ -282,7 +282,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         _trayIcon = new NotifyIcon
         {
             Icon = _appIcon,
-            Text = Program.IsCanary ? "ZeroFrame Canary — Experimental Lab Active" : "ZeroFrame — Gaming Tray Active (F8 Clip)",
+            Text = Program.IsCanary ? "ZeroFrame Canary — Read-Only Preview" : "ZeroFrame — Gaming Tray Active (F8 Clip)",
             Visible = true,
             ContextMenuStrip = menu
         };
@@ -292,8 +292,11 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             if (e.Button == MouseButtons.Left) OpenStudioWindow();
         };
 
-        // Native Win32 global hotkeys stay alive even when WebView2 UI is completely disposed
-        _hotkeyWindow = new HotkeyMessageWindow(OnGlobalHotkeyPressed, msg => AppendControllerLog("HOTKEY", msg));
+        // Native Win32 global hotkeys stay alive even when WebView2 UI is completely disposed (NEVER register in Canary!)
+        if (!Program.IsCanary)
+        {
+            _hotkeyWindow = new HotkeyMessageWindow(OnGlobalHotkeyPressed, msg => AppendControllerLog("HOTKEY", msg));
+        }
 
         // Native WinMM microphone vocal emotion detector (only opens audio device when enabled AND game is active — B12)
         _micMonitor = new MicHypeMonitor((kind, peakDb, baselineDb, deltaDb, durationMs, burstCount, clipRatio, confidence) =>
@@ -1105,7 +1108,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         _perfLogger.Dispose();
         _rtssReader.Dispose();
         _micMonitor.Dispose();
-        _hotkeyWindow.Dispose();
+        _hotkeyWindow?.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
 
