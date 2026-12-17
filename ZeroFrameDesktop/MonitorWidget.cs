@@ -90,6 +90,10 @@ internal sealed class WidgetTelemetrySnapshot
     public string Game { get; set; } = "overwatch2";
     public string? ActiveProcess { get; set; }
     public string MatchState { get; set; } = "idle";
+    /// <summary>"searching" only when the controller confirmed an explicit matchmaking banner; "menu" otherwise.</summary>
+    public string? QueuePhase { get; set; }
+    /// <summary>UTC time the confirmed matchmaking search started (null unless QueuePhase == "searching").</summary>
+    public DateTime? QueueStartedUtc { get; set; }
     public bool MatchDetectorEnabled { get; set; } = true;
     public double ObsFps { get; set; }
     public double ObsFrameTimeMs { get; set; }
@@ -796,7 +800,9 @@ internal sealed class ZeroFrameMonitorWidget : Form
             _recStartedUtc = null;
         }
 
-        string stateKey = string.IsNullOrWhiteSpace(next.ActiveProcess) ? "no_game" : next.MatchState;
+        string stateKey = string.IsNullOrWhiteSpace(next.ActiveProcess)
+            ? "no_game"
+            : (next.MatchState == "menu_or_queue" && next.QueuePhase == "searching" ? "queue_searching" : next.MatchState);
         if (stateKey != _lastTrackedMatchState)
         {
             _lastTrackedMatchState = stateKey;
@@ -1146,7 +1152,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
             g.FillPath(mBrush, mPath);
             g.DrawPath(mPen, mPath);
         }
-        using (var mTxt = new SolidBrush(_snap.MatchState == "in_match" ? ColGreen : (_snap.MatchState == "menu_or_queue" ? ColBlue : ColMuted)))
+        bool queueSearching = _snap.MatchState == "menu_or_queue" && string.Equals(_snap.QueuePhase, "searching", StringComparison.OrdinalIgnoreCase);
+        using (var mTxt = new SolidBrush(_snap.MatchState == "in_match" ? ColGreen : (queueSearching ? ColBlue : ColMuted)))
         {
             g.DrawString(matchLabel, _fSmall, mTxt, matchRect.X + 7, matchRect.Y + 4);
         }
@@ -1602,12 +1609,21 @@ internal sealed class ZeroFrameMonitorWidget : Form
             var el = DateTime.UtcNow - _stateStartedUtc.Value;
             timer = $" {(int)el.TotalMinutes:D2}:{el.Seconds:D2}";
         }
+        // Only a controller-confirmed matchmaking search gets a QUEUE timer; plain menus never do.
+        bool queueConfirmed = _snap.MatchState == "menu_or_queue"
+            && string.Equals(_snap.QueuePhase, "searching", StringComparison.OrdinalIgnoreCase);
+        if (queueConfirmed && _snap.QueueStartedUtc.HasValue)
+        {
+            var qel = DateTime.UtcNow - _snap.QueueStartedUtc.Value;
+            if (qel < TimeSpan.Zero) qel = TimeSpan.Zero;
+            timer = $" {(int)qel.TotalMinutes:D2}:{qel.Seconds:D2}";
+        }
         return _snap.MatchState switch
         {
             "in_match" => $"IN MATCH{timer}",
             "match_ending" => "MATCH END",
             "practice_range" => "PRACTICE",
-            "menu_or_queue" => $"QUEUE{timer}",
+            "menu_or_queue" => queueConfirmed ? $"QUEUE{timer}" : "IN MENU",
             _ => TrimLabel(_snap.ActiveProcess.Replace(".exe", "", StringComparison.OrdinalIgnoreCase).ToUpperInvariant(), 14)
         };
     }

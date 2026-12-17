@@ -353,6 +353,13 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             {
                 next.MatchDetectorEnabled = GetBool(md, "enabled", true);
                 next.MatchState = GetStr(md, "state", "idle");
+                next.QueuePhase = GetNullableStr(md, "queuePhase");
+                var queueStartedRaw = GetNullableStr(md, "queueStartedAt");
+                next.QueueStartedUtc = !string.IsNullOrWhiteSpace(queueStartedRaw)
+                    && DateTime.TryParse(queueStartedRaw, System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var qs)
+                    ? qs
+                    : null;
             }
 
             if (root.TryGetProperty("obsStats", out var os) && os.ValueKind == JsonValueKind.Object)
