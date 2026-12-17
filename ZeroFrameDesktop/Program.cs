@@ -79,6 +79,9 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
 
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _appIcon;
+    // Game process the controller's GameWatcher reports as active (e.g. "Overwatch.exe"); read by the
+    // Studio window's foreground watcher so any ZeroFrame-detected game also triggers auto-hide-to-tray.
+    private volatile string? _controllerActiveProcess;
     private readonly ToolStripMenuItem _startupItem;
     private readonly ToolStripMenuItem _micHypeItem;
     private readonly ToolStripMenuItem _gameBoostItem;
@@ -320,7 +323,11 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             () => _backendProc is { HasExited: false } p ? p.Id : null
         );
         _telemetry.QueueAlertReceived += alert => _uiSync.Post(_ => HandleQueueAlert(alert), null);
-        _telemetry.SnapshotUpdated += (_, gameRunning) => _micMonitor.SetGameActive(gameRunning);
+        _telemetry.SnapshotUpdated += (snap, gameRunning) =>
+        {
+            _micMonitor.SetGameActive(gameRunning);
+            _controllerActiveProcess = snap.ActiveProcess;
+        };
 
         // Zero-GPU-tax native C# GDI+ 2nd-monitor telemetry widget (subscribes to TelemetryService; 0 work when hidden)
         _monitorWidget = new ZeroFrameMonitorWidget(
@@ -786,7 +793,8 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
                 ct => WaitForBackendReadyAsync(15000, ct),
                 _controllerLogPath,
                 () => _ = Task.Run(() => EnsureBackendStarted()),
-                action => _monitorWidget.RunTroubleshootAction(action)
+                action => _monitorWidget.RunTroubleshootAction(action),
+                () => _controllerActiveProcess
             );
             _studioForm.FormClosed += (_, _) =>
             {
@@ -1214,6 +1222,23 @@ internal sealed class ZeroFrameStudioForm : Form
     private bool _webViewInitialized;
     private bool _loadedLiveApp;
 
+    // ---- True Zero-Frame Gaming Mode: auto-hide to tray + suspend WebView2 when a game takes focus ----
+    // Polls GetForegroundWindow every 1.5s ONLY while this window is visible (timer stops on Hide → 0 overhead in tray).
+    private static readonly HashSet<string> KnownGameProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Overwatch",
+        "VALORANT-Win64-Shipping",
+        "Discovery",
+        "Discovery-e",
+        "Discovery-d",
+        "Discovery-Win64-Shipping",
+        "Marvel-Win64-Shipping",
+    };
+    private readonly Func<string?>? _getControllerActiveProcess;
+    private readonly System.Windows.Forms.Timer _gameFocusTimer = new() { Interval = 1500 };
+    private bool _webViewSuspended;
+    private bool _suspendInFlight;
+
     private static bool IsSameOrigin(string candidateUrl, Uri allowedUri)
     {
         if (!Uri.TryCreate(candidateUrl, UriKind.Absolute, out var parsed)) return false;
@@ -1230,9 +1255,11 @@ internal sealed class ZeroFrameStudioForm : Form
         Func<CancellationToken, Task<bool>>? waitForBackendReady = null,
         string? controllerLogPath = null,
         Action? onRetryBackend = null,
-        Func<string, WidgetTroubleshootResult>? onWidgetTroubleshoot = null)
+        Func<string, WidgetTroubleshootResult>? onWidgetTroubleshoot = null,
+        Func<string?>? getControllerActiveProcess = null)
     {
         _url = url;
+        _getControllerActiveProcess = getControllerActiveProcess;
         _userDataFolder = userDataFolder;
         _appDataDir = appDataDir;
         _onWidgetPrefsUpdated = onWidgetPrefsUpdated;
@@ -1263,6 +1290,8 @@ internal sealed class ZeroFrameStudioForm : Form
         };
         FormClosed += (_, _) =>
         {
+            _gameFocusTimer.Stop();
+            _gameFocusTimer.Dispose();
             _formCts.Cancel();
             _formCts.Dispose();
             _smallIcon.Dispose();
@@ -1276,7 +1305,111 @@ internal sealed class ZeroFrameStudioForm : Form
                 BeginInvoke(Close);
             }
         };
+        _gameFocusTimer.Tick += (_, _) => CheckForegroundGame();
+        VisibleChanged += (_, _) =>
+        {
+            if (IsDisposed) return;
+            if (Visible)
+            {
+                ResumeWebViewIfSuspended();
+                _gameFocusTimer.Start();
+            }
+            else
+            {
+                // Already in tray: no polling at all.
+                _gameFocusTimer.Stop();
+            }
+        };
         Load += async (_, _) => await InitWebViewAsync();
+    }
+
+    private bool IsGameProcess(string processName)
+    {
+        if (string.IsNullOrEmpty(processName)) return false;
+        if (KnownGameProcesses.Contains(processName)) return true;
+        string? reported = _getControllerActiveProcess?.Invoke();
+        if (string.IsNullOrWhiteSpace(reported)) return false;
+        string reportedStem = Path.GetFileNameWithoutExtension(reported.Trim());
+        return string.Equals(reportedStem, processName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void CheckForegroundGame()
+    {
+        if (IsDisposed || !Visible || _suspendInFlight) return;
+        try
+        {
+            IntPtr hwnd = NativeMethods.GetForegroundWindow();
+            if (hwnd == IntPtr.Zero || hwnd == Handle) return;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == 0 || pid == (uint)Environment.ProcessId) return;
+            string name;
+            using (var proc = Process.GetProcessById((int)pid))
+            {
+                name = proc.ProcessName;
+            }
+            if (IsGameProcess(name))
+            {
+                _ = HideToTrayAndSuspendAsync();
+            }
+        }
+        catch
+        {
+            // Foreground process exited / access denied: ignore this tick.
+        }
+    }
+
+    /// <summary>
+    /// Hides Studio to the tray (tray icon + hotkeys keep running) and suspends WebView2 so Chromium
+    /// releases GPU compositing and throttles JS timers while the game has focus.
+    /// </summary>
+    private async Task HideToTrayAndSuspendAsync()
+    {
+        if (IsDisposed || _suspendInFlight) return;
+        _suspendInFlight = true;
+        try
+        {
+            _gameFocusTimer.Stop();
+            Hide();
+            // TrySuspendAsync requires the controller to be invisible; hide the control explicitly.
+            _webView.Visible = false;
+            var core = _webView.CoreWebView2;
+            if (core != null && !core.IsSuspended)
+            {
+                _webViewSuspended = await core.TrySuspendAsync();
+            }
+        }
+        catch
+        {
+            // Best-effort: window is hidden either way.
+        }
+        finally
+        {
+            _suspendInFlight = false;
+            // The user may have restored the window while TrySuspendAsync was pending.
+            if (!IsDisposed && Visible) ResumeWebViewIfSuspended();
+        }
+    }
+
+    private void ResumeWebViewIfSuspended()
+    {
+        if (IsDisposed) return;
+        try
+        {
+            if (!_webView.Visible) _webView.Visible = true;
+            var core = _webView.CoreWebView2;
+            if (core != null && (_webViewSuspended || core.IsSuspended))
+            {
+                core.Resume();
+            }
+        }
+        catch
+        {
+            // Ignore: navigation/visibility also resumes WebView2 implicitly.
+        }
+        finally
+        {
+            _webViewSuspended = false;
+        }
     }
 
     public void RetryIfNotLoaded()
@@ -2321,6 +2454,12 @@ internal sealed class JobObject : IDisposable
 
 internal static class NativeMethods
 {
+    [DllImport("user32.dll")]
+    internal static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
