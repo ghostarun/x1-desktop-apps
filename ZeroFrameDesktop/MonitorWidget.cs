@@ -89,6 +89,8 @@ internal sealed class WidgetTelemetrySnapshot
     public string Mode { get; set; } = "full_match";
     public string Game { get; set; } = "overwatch2";
     public string? ActiveProcess { get; set; }
+    /// <summary>True only when the controller's GameWatcher explicitly reports state == GAME_ACTIVE (never inferred from RTSS).</summary>
+    public bool ControllerGameActive { get; set; }
     public string MatchState { get; set; } = "idle";
     /// <summary>"searching" only when the controller confirmed an explicit matchmaking banner; "menu" otherwise.</summary>
     public string? QueuePhase { get; set; }
@@ -282,8 +284,25 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
     private bool IsTestPreviewActive() => DateTime.UtcNow < _testPreviewUntilUtc;
 
-    public bool ShouldBeVisibleNow(bool gameRunning) =>
-        IsTestPreviewActive() || (_prefs.Visible && (!_prefs.OnlyShowInGame || gameRunning));
+    // Single-monitor guard: on a 1-display PC the widget would sit on top of the user's fullscreen game,
+    // so it is NEVER auto-shown there. It appears only after an explicit "Show Widget" (tray / UI / --show-widget).
+    private volatile bool _userRequestedShow;
+
+    public bool IsSingleMonitor => Screen.AllScreens.Length < 2;
+
+    /// <summary>True when the widget is suppressed purely by the single-monitor guard (for tray checkbox state).</summary>
+    public bool IsSuppressedBySingleMonitorGuard => IsSingleMonitor && !_userRequestedShow && !IsTestPreviewActive();
+
+    public bool ShouldBeVisibleNow(bool gameRunning)
+    {
+        if (IsTestPreviewActive()) return true;
+        if (IsSingleMonitor)
+        {
+            // Explicit user request only; ignore auto-show-on-game-detected entirely.
+            return _userRequestedShow && _prefs.Visible;
+        }
+        return _prefs.Visible && (!_prefs.OnlyShowInGame || gameRunning);
+    }
 
     private bool IsZeroImpact() =>
         string.Equals(_prefs.TelemetryMode, "zero_impact", StringComparison.OrdinalIgnoreCase);
@@ -474,6 +493,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
     public void ShowWidget(bool forceOverrideInGame = false)
     {
+        _userRequestedShow = true;
         _prefs.Visible = true;
         if (forceOverrideInGame)
         {
@@ -486,6 +506,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
     public void HideWidget()
     {
+        _userRequestedShow = false;
         _prefs.Visible = false;
         _prefs.Save(_prefsPath);
         _prefsLastWriteUtc = File.Exists(_prefsPath) ? File.GetLastWriteTimeUtc(_prefsPath) : DateTime.UtcNow;

@@ -45,8 +45,98 @@ internal static class Program
         }
 
         ApplicationConfiguration.Initialize();
-        using var app = new ZeroFrameTrayContext(startInTray, showWidgetOnly);
-        Application.Run(app);
+        RegisterGlobalExceptionHandlers();
+        try
+        {
+            using var app = new ZeroFrameTrayContext(startInTray, showWidgetOnly);
+            Application.Run(app);
+        }
+        catch (Exception ex)
+        {
+            LogCrash("Fatal error during startup/run", ex);
+            ShowFriendlyCrashMessage();
+        }
+    }
+
+    internal static string CrashLogPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "ZeroFrame",
+        "zeroframe-desktop-crash.log");
+
+    private static readonly object CrashLogLock = new();
+    private static int _crashDialogShown;
+
+    private static void RegisterGlobalExceptionHandlers()
+    {
+        try
+        {
+            // Must be set before any control is created; routes WinForms UI-thread exceptions to ThreadException
+            // instead of the raw .NET "Continue / Quit" dialog.
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (_, e) =>
+            {
+                LogCrash("Unhandled UI-thread exception", e.Exception);
+                ShowFriendlyCrashMessage();
+            };
+            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            {
+                LogCrash(e.IsTerminating ? "Unhandled fatal exception" : "Unhandled exception", e.ExceptionObject as Exception ?? new Exception(e.ExceptionObject?.ToString() ?? "unknown"));
+                if (e.IsTerminating) ShowFriendlyCrashMessage();
+            };
+            TaskScheduler.UnobservedTaskException += (_, e) =>
+            {
+                LogCrash("Unobserved task exception", e.Exception);
+                e.SetObserved();
+            };
+        }
+        catch (Exception ex)
+        {
+            LogCrash("Registering exception handlers failed", ex);
+        }
+    }
+
+    internal static void LogCrash(string context, Exception? ex)
+    {
+        try
+        {
+            lock (CrashLogLock)
+            {
+                string path = CrashLogPath;
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                if (File.Exists(path) && new FileInfo(path).Length > 512 * 1024)
+                {
+                    string prev = path + ".1";
+                    if (File.Exists(prev)) File.Delete(prev);
+                    File.Move(path, prev);
+                }
+                File.AppendAllText(path,
+                    $"[{DateTime.UtcNow:O}] [{(IsCanary ? "canary" : "stable")}] {context}{Environment.NewLine}{ex}{Environment.NewLine}{Environment.NewLine}");
+            }
+        }
+        catch
+        {
+            // logging must never throw
+        }
+    }
+
+    private static void ShowFriendlyCrashMessage()
+    {
+        // Show at most one dialog per run so a crash loop can't spam the user
+        if (Interlocked.Exchange(ref _crashDialogShown, 1) != 0) return;
+        try
+        {
+            MessageBox.Show(
+                "ZeroFrame hit an unexpected problem.\n\n" +
+                "Technical details were saved to:\n" + CrashLogPath + "\n\n" +
+                "If this keeps happening, please attach that file when you report the issue.",
+                "ZeroFrame",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+        catch
+        {
+            // nothing more we can do
+        }
     }
 
     private static void SignalExistingInstance(string command = "SHOW")
@@ -194,6 +284,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             Checked = IsAutoStartEnabled()
         };
         _startupItem.Click += (_, _) => SetAutoStart(_startupItem.Checked);
+        // (SetAutoStart reverts the checkbox + shows a friendly balloon if the registry write is blocked)
 
         _micHypeItem = new ToolStripMenuItem("Vocal Detector (Laugh / Rage / Hype)")
         {
@@ -325,7 +416,9 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         _telemetry.QueueAlertReceived += alert => _uiSync.Post(_ => HandleQueueAlert(alert), null);
         _telemetry.SnapshotUpdated += (snap, gameRunning) =>
         {
-            _micMonitor.SetGameActive(gameRunning);
+            // Privacy: RTSS being present/hooked is NOT a game. Only open the mic when the controller
+            // explicitly reports GAME_ACTIVE or a recording is active.
+            _micMonitor.SetGameActive(snap.ControllerOnline && (snap.ControllerGameActive || snap.RecordingActive));
             _controllerActiveProcess = snap.ActiveProcess;
         };
 
@@ -354,7 +447,8 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         }
         else
         {
-            _widgetItem.Checked = _monitorWidget.PrefVisible;
+            // Single-monitor PCs: widget stays hidden until the user explicitly clicks "Show Widget".
+            _widgetItem.Checked = _monitorWidget.PrefVisible && !_monitorWidget.IsSuppressedBySingleMonitorGuard;
         }
 
         if (!startInTray)
@@ -1087,22 +1181,43 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
 
     private static bool IsAutoStartEnabled()
     {
-        using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, false);
-        return key?.GetValue(RunValueName) is string s && !string.IsNullOrWhiteSpace(s);
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, false);
+            return key?.GetValue(RunValueName) is string s && !string.IsNullOrWhiteSpace(s);
+        }
+        catch (Exception ex)
+        {
+            Program.LogCrash("Reading autostart registry value failed", ex);
+            return false;
+        }
     }
 
-    private static void SetAutoStart(bool enable)
+    // Returns false (and shows a friendly message) if the registry write was blocked (policy / AV / permissions).
+    private bool SetAutoStart(bool enable)
     {
-        using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true);
-        if (key == null) return;
-        if (enable)
+        try
         {
-            string exe = Environment.ProcessPath ?? Application.ExecutablePath;
-            key.SetValue(RunValueName, $"\"{exe}\" --tray");
+            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true);
+            if (key == null) throw new InvalidOperationException("Windows startup registry key is unavailable.");
+            if (enable)
+            {
+                string exe = Environment.ProcessPath ?? Application.ExecutablePath;
+                key.SetValue(RunValueName, $"\"{exe}\" --tray");
+            }
+            else
+            {
+                key.DeleteValue(RunValueName, false);
+            }
+            return true;
         }
-        else
+        catch (Exception ex)
         {
-            key.DeleteValue(RunValueName, false);
+            Program.LogCrash("Toggling autostart registry value failed", ex);
+            // Revert the checkbox so the UI reflects reality
+            _startupItem.Checked = IsAutoStartEnabled();
+            ShowBalloon("ZeroFrame", "Couldn't change the Start-with-Windows setting (blocked by Windows policy or security software). Nothing was changed.");
+            return false;
         }
     }
 
@@ -1561,6 +1676,30 @@ internal sealed class ZeroFrameStudioForm : Form
                 Process.Start(new ProcessStartInfo("https://go.microsoft.com/fwlink/p/?LinkId=2124703") { UseShellExecute = true });
             }
             BeginInvoke(Close);
+        }
+        catch (Exception ex)
+        {
+            Program.LogCrash("WebView2 initialization failed", ex);
+            try
+            {
+                var choice = MessageBox.Show(
+                    "ZeroFrame Studio could not start its built-in browser (WebView2).\n\n" +
+                    "Click YES to open ZeroFrame Studio in your regular browser instead, or NO to close this window. " +
+                    "ZeroFrame keeps running in the tray either way.\n\nDetails were saved to:\n" + Program.CrashLogPath,
+                    "ZeroFrame — Studio Window Problem",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning
+                );
+                if (choice == DialogResult.Yes)
+                {
+                    Process.Start(new ProcessStartInfo(_url) { UseShellExecute = true });
+                }
+                if (!IsDisposed) BeginInvoke(Close);
+            }
+            catch
+            {
+                // never let the fallback prompt itself crash the host
+            }
         }
     }
 

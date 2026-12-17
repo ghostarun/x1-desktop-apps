@@ -347,6 +347,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             if (root.TryGetProperty("gameWatcher", out var gw) && gw.ValueKind == JsonValueKind.Object)
             {
                 next.ActiveProcess = GetNullableStr(gw, "activeProcess");
+                next.ControllerGameActive = string.Equals(GetNullableStr(gw, "state"), "GAME_ACTIVE", StringComparison.OrdinalIgnoreCase);
             }
 
             if (root.TryGetProperty("matchDetector", out var md) && md.ValueKind == JsonValueKind.Object)
