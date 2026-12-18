@@ -1223,28 +1223,50 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
 
     private void QuitApp()
     {
+        if (_isQuitting) return; // re-entrant IPC QUIT / tray Exit
         _isQuitting = true;
-        _cts.Cancel();
-        _telemetry.Dispose();
-        _gameBoost.Dispose();
-        _perfLogger.Dispose();
-        _rtssReader.Dispose();
-        _micMonitor.Dispose();
-        _hotkeyWindow?.Dispose();
-        _trayIcon.Visible = false;
-        _trayIcon.Dispose();
-
-        if (!_monitorWidget.IsDisposed)
+        // Every step is isolated: one component failing to dispose (seen: NullReferenceException in a
+        // disposer) used to abort the whole quit with a crash dialog and leave ZeroFrame running.
+        void Step(string name, Action a)
         {
-            _monitorWidget.Close();
-            _monitorWidget.Dispose();
+            try { a(); }
+            catch (Exception ex) { Program.LogCrash($"QuitApp step '{name}' failed (continuing shutdown)", ex); }
         }
-
-        if (_studioForm != null && !_studioForm.IsDisposed)
+        Step("cts", () => _cts.Cancel());
+        Step("telemetry", () => _telemetry?.Dispose());
+        Step("gameBoost", () => _gameBoost?.Dispose());
+        Step("perfLogger", () => _perfLogger?.Dispose());
+        Step("rtssReader", () => _rtssReader?.Dispose());
+        Step("micMonitor", () => _micMonitor?.Dispose());
+        Step("hotkeyWindow", () => _hotkeyWindow?.Dispose());
+        Step("trayIcon", () =>
         {
-            _studioForm.Close();
-            _studioForm.Dispose();
-        }
+            if (_trayIcon == null) return;
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+        });
+
+        Step("monitorWidget", () =>
+        {
+            if (_monitorWidget != null && !_monitorWidget.IsDisposed)
+            {
+                _monitorWidget.Close();
+                _monitorWidget.Dispose();
+            }
+        });
+
+        Step("studioForm", () =>
+        {
+            // Close() raises FormClosed, whose handler sets _studioForm = null: dispose via a local copy
+            // (this was the NullReferenceException behind the "ZeroFrame hit an unexpected problem" on quit).
+            var form = _studioForm;
+            if (form != null && !form.IsDisposed)
+            {
+                form.Close();
+                if (!form.IsDisposed) form.Dispose();
+            }
+            _studioForm = null;
+        });
 
         // Ask controller to stop ZeroFrame-started OBS outputs and checkpoint SQLite WAL cleanly before killing (P2)
         try
@@ -1274,9 +1296,9 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             // JobObject guarantees cleanup
         }
 
-        _http.Dispose();
-        _job.Dispose();
-        _appIcon.Dispose();
+        Step("http", () => _http.Dispose());
+        Step("job", () => _job.Dispose());
+        Step("appIcon", () => _appIcon?.Dispose());
         ExitThread();
     }
 
