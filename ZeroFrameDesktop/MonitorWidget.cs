@@ -118,6 +118,12 @@ internal sealed class WidgetTelemetrySnapshot
     public bool DiscordConfigured { get; set; }
     public List<AudioTrackLevel> AudioTracks { get; set; } = new();
     public RtssReading? Rtss { get; set; }
+    /// <summary>"competitive_replay" | "full_match" | "session_continuous"</summary>
+    public string CaptureMode { get; set; } = "full_match";
+    /// <summary>Mirrors settings.maxFpsSuspendOcrInMatch (ultra-light gaming mode).</summary>
+    public bool UltraGamingMode { get; set; }
+    public bool WebcamEnabled { get; set; }
+    public string? WebcamDevice { get; set; }
 }
 
 /// <summary>
@@ -254,8 +260,10 @@ internal sealed class ZeroFrameMonitorWidget : Form
         };
         VisibleChanged += (_, _) =>
         {
+            _telemetry.SetControlStateWanted(Visible);
             if (Visible)
             {
+                _telemetry.InvalidateControlState();
                 ApplySnapshotOnUi(_telemetry.LatestSnapshot, _rtssRunning, syncFullHistory: true);
             }
             _onVisibilityChanged(Visible);
@@ -604,9 +612,13 @@ internal sealed class ZeroFrameMonitorWidget : Form
         _snap.InactivityKickEpoch.HasValue &&
         _snap.InactivityKickEpoch.Value > DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
+    private const int ControlsGridHeight = 54;
+
     private int ComputeDesiredHeight()
     {
         int extra = HasActiveInactivityBanner() ? 30 : 0;
+        // Mid-game 2x2 control grid: 2 rows x 24px + 6px row gap + 6px lead-in spacing
+        if (_prefs.ShowQuickActions) extra += ControlsGridHeight + 6;
         if (IsZeroImpact()) return 90 + extra;
         if (_prefs.CompactMode) return 108 + extra;
         int h = 44 + extra; // header + optional live inactivity countdown chip
@@ -953,6 +965,18 @@ internal sealed class ZeroFrameMonitorWidget : Form
             case "bookmark":
                 _onDropBookmark();
                 break;
+            case "cycle_fps":
+                CycleFpsTrackerMode();
+                break;
+            case "toggle_ultra":
+                _ = ToggleUltraModeAsync();
+                break;
+            case "toggle_cam":
+                _ = ToggleWebcamAsync();
+                break;
+            case "cycle_clip_mode":
+                _ = CycleCaptureModeAsync();
+                break;
             case "toggle_ntfy":
                 _ = ToggleAlertChannelAsync("ntfy");
                 break;
@@ -1040,13 +1064,15 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
         if (IsZeroImpact())
         {
-            DrawClipsStatusStrip(g, pad, y + 6, innerW, modeTag: "ZERO IMPACT");
+            int zy = DrawClipsStatusStrip(g, pad, y + 6, innerW, modeTag: "ZERO IMPACT");
+            if (_prefs.ShowQuickActions) DrawMidGameControls(g, pad, zy + 6, innerW);
             return;
         }
 
         if (_prefs.CompactMode)
         {
             DrawCompactStrip(g, pad, y + 6, innerW);
+            if (_prefs.ShowQuickActions) DrawMidGameControls(g, pad, y + 6 + 56 + 6, innerW);
             return;
         }
 
@@ -1085,6 +1111,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
         if (_prefs.ShowQuickActions)
         {
             DrawQuickActionsModule(g, pad, y + 6, innerW);
+            // Quick actions occupy 30 + 6 + 24 = 60px
+            DrawMidGameControls(g, pad, y + 6 + 60 + 6, innerW);
         }
     }
 
@@ -1528,6 +1556,99 @@ internal sealed class ZeroFrameMonitorWidget : Form
         {
             // Next telemetry poll reconciles state automatically
         }
+    }
+
+    private void CycleFpsTrackerMode()
+    {
+        string next = _prefs.TelemetryMode switch
+        {
+            "zero_impact" => "live_metrics",
+            "live_metrics" => "monitor_and_store",
+            _ => "zero_impact"
+        };
+        _prefs.TelemetryMode = next;
+        _prefs.Save(_prefsPath);
+        _prefsLastWriteUtc = File.Exists(_prefsPath) ? File.GetLastWriteTimeUtc(_prefsPath) : DateTime.UtcNow;
+        _telemetry.SetTelemetryMode(next);
+        RefreshLayoutHeight();
+        SyncVisibilityForGameState(_lastKnownGameRunning);
+    }
+
+    private async Task SendControlAsync(HttpMethod method, string path, string json)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(method, $"{_telemetry.BaseUrl}{path}")
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+            using var resp = await WidgetHttp.SendAsync(req).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Next throttled poll reconciles state
+        }
+        _telemetry.InvalidateControlState();
+    }
+
+    private Task ToggleUltraModeAsync()
+    {
+        bool next = !_snap.UltraGamingMode;
+        _snap.UltraGamingMode = next; // optimistic
+        Invalidate();
+        return Task.Run(() => SendControlAsync(HttpMethod.Patch, "/api/settings", $"{{\"maxFpsSuspendOcrInMatch\":{(next ? "true" : "false")}}}"));
+    }
+
+    private Task ToggleWebcamAsync()
+    {
+        bool next = !_snap.WebcamEnabled;
+        _snap.WebcamEnabled = next;
+        Invalidate();
+        return Task.Run(() => SendControlAsync(HttpMethod.Post, "/api/capture/av/webcam", $"{{\"enabled\":{(next ? "true" : "false")}}}"));
+    }
+
+    private Task CycleCaptureModeAsync()
+    {
+        string next = _snap.CaptureMode switch
+        {
+            "competitive_replay" => "full_match",
+            "full_match" => "session_continuous",
+            _ => "competitive_replay"
+        };
+        _snap.CaptureMode = next;
+        _snap.Mode = next;
+        Invalidate();
+        return Task.Run(() => SendControlAsync(HttpMethod.Post, "/api/capture/mode", $"{{\"mode\":\"{next}\"}}"));
+    }
+
+    /// <summary>2x2 mid-game control grid (54px): FPS tracker mode, Ultra mode, Webcam, Clipping mode.</summary>
+    private void DrawMidGameControls(Graphics g, int x, int y, int w)
+    {
+        int gap = 6, pillH = 24;
+        int pillW = (w - gap) / 2;
+        int row2 = y + pillH + gap;
+
+        string fpsLabel = _prefs.TelemetryMode switch
+        {
+            "zero_impact" => "○ FPS: Zero",
+            "live_metrics" => "● FPS: Live",
+            _ => "● FPS: Record"
+        };
+        DrawAlertTogglePill(g, new Rectangle(x, y, pillW, pillH), fpsLabel, "cycle_fps", !IsZeroImpact(), ColBlue);
+
+        bool ultra = _snap.UltraGamingMode;
+        DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, y, pillW, pillH), ultra ? "ULTRA: ON" : "ULTRA: OFF", "toggle_ultra", true, ultra ? ColGreen : ColAmber);
+
+        bool cam = _snap.WebcamEnabled;
+        DrawAlertTogglePill(g, new Rectangle(x, row2, pillW, pillH), cam ? "● CAM ON" : "○ CAM OFF", "toggle_cam", cam, ColGreen);
+
+        string clipLabel = _snap.CaptureMode switch
+        {
+            "competitive_replay" => "Replay F8",
+            "session_continuous" => "Continuous",
+            _ => "Auto Match"
+        };
+        DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, row2, pillW, pillH), "Clip: " + clipLabel, "cycle_clip_mode", true, ColBlue);
     }
 
     private void DrawQuickActionsModule(Graphics g, int x, int y, int w)

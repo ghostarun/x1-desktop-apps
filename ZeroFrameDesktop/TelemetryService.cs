@@ -227,6 +227,17 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     private readonly List<FpsSample> _history = new(HistoryCapacity);
 
     private WidgetTelemetrySnapshot _latest = new();
+    // Lightweight mid-game control state (ultra mode + webcam), refreshed at most every 10s and only while a widget is visible.
+    private volatile bool _controlStateWanted;
+    private long _lastAuxTickMs = -100000;
+    private bool _auxUltra;
+    private bool _auxWebcamEnabled;
+    private string? _auxWebcamDevice;
+
+    /// <summary>Widget sets this while visible so ultra/webcam state is polled (cheap, throttled).</summary>
+    public void SetControlStateWanted(bool wanted) => _controlStateWanted = wanted;
+    /// <summary>Force the next poll to re-read ultra/webcam state (after a control click).</summary>
+    public void InvalidateControlState() => Interlocked.Exchange(ref _lastAuxTickMs, -100000);
     private volatile string _telemetryMode = "monitor_and_store";
     private int _lastQueueAlertSeq;
     private DateTime? _recStartedUtc;
@@ -494,6 +505,38 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         {
             next.ControllerOnline = false;
         }
+
+        if (next.ControllerOnline && _controlStateWanted)
+        {
+            long nowMs = Environment.TickCount64;
+            if (nowMs - Interlocked.Read(ref _lastAuxTickMs) >= 10000)
+            {
+                Interlocked.Exchange(ref _lastAuxTickMs, nowMs);
+                try
+                {
+                    using var sDoc = JsonDocument.Parse(await _http.GetStringAsync($"{_baseUrl}/api/settings", ct));
+                    if (sDoc.RootElement.TryGetProperty("settings", out var sObj) && sObj.ValueKind == JsonValueKind.Object)
+                        _auxUltra = GetBool(sObj, "maxFpsSuspendOcrInMatch");
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { }
+                try
+                {
+                    using var wDoc = JsonDocument.Parse(await _http.GetStringAsync($"{_baseUrl}/api/capture/av/webcam", ct));
+                    if (wDoc.RootElement.TryGetProperty("config", out var wObj) && wObj.ValueKind == JsonValueKind.Object)
+                    {
+                        _auxWebcamEnabled = GetBool(wObj, "enabled");
+                        _auxWebcamDevice = GetNullableStr(wObj, "deviceName");
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { }
+            }
+        }
+        next.CaptureMode = next.Mode;
+        next.UltraGamingMode = _auxUltra;
+        next.WebcamEnabled = _auxWebcamEnabled;
+        next.WebcamDevice = _auxWebcamDevice;
 
         // Honest FPS separation: NEVER substitute OBS's 60 fps canvas rate as game FPS!
         // Only record real game FPS/frametime samples from RTSS shared memory.
