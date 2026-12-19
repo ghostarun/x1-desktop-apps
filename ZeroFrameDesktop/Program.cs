@@ -1503,6 +1503,7 @@ internal sealed class ZeroFrameStudioForm : Form
     {
         if (IsDisposed || _suspendInFlight) return;
         _suspendInFlight = true;
+        bool closeForm = false;
         try
         {
             _gameFocusTimer.Stop();
@@ -1513,17 +1514,24 @@ internal sealed class ZeroFrameStudioForm : Form
             if (core != null && !core.IsSuspended)
             {
                 _webViewSuspended = await core.TrySuspendAsync();
+                if (!_webViewSuspended) closeForm = true;
             }
         }
         catch
         {
-            // Best-effort: window is hidden either way.
+            // Strict quiet mode: suspension failed while a game is focused -> fully close Studio.
+            closeForm = true;
         }
         finally
         {
             _suspendInFlight = false;
+            if (closeForm && !IsDisposed && !Visible)
+            {
+                // Closing disposes WebView2 (tray, hotkeys and controller live outside this form).
+                try { Close(); } catch { }
+            }
             // The user may have restored the window while TrySuspendAsync was pending.
-            if (!IsDisposed && Visible) ResumeWebViewIfSuspended();
+            else if (!IsDisposed && Visible) ResumeWebViewIfSuspended();
         }
     }
 

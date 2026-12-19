@@ -458,57 +458,14 @@ internal sealed class ZeroFramePerfLogger : IDisposable
 
     private List<PerfCulpritInfo> CollectDropCulprits(string? activeGameExe)
     {
-        // Refresh rolling suspects right away (captures CPU spikes that occurred IMMEDIATELY BEFORE the drop!)
-        UpdateRollingSuspectCpu();
+        // Use the already-cached rolling snapshot only (no process enumeration at drop time).
         var merged = new Dictionary<int, PerfCulpritInfo>();
         foreach (var rc in _latestRollingCulprits)
         {
             merged[rc.Pid] = rc;
         }
 
-        // Supplement with a Stopwatch-timed 120ms full-process delta (including <40 MB processes like powershell/tasklist)
-        string gameStem = string.IsNullOrEmpty(activeGameExe) ? "" : Path.GetFileNameWithoutExtension(activeGameExe);
-        var snap1 = new Dictionary<int, (string Name, TimeSpan Cpu, double RamMb)>();
-
-        try
-        {
-            var sw = Stopwatch.StartNew();
-            foreach (var p in Process.GetProcesses())
-            {
-                try
-                {
-                    if (p.Id <= 4 || string.Equals(p.ProcessName, gameStem, StringComparison.OrdinalIgnoreCase)) continue;
-                    double ramMb = p.WorkingSet64 / (1024.0 * 1024.0);
-                    snap1[p.Id] = (p.ProcessName, p.TotalProcessorTime, ramMb);
-                }
-                catch { }
-                finally { p.Dispose(); }
-            }
-
-            Thread.Sleep(120);
-            double elapsedMs = Math.Max(50.0, sw.Elapsed.TotalMilliseconds);
-
-            foreach (var kv in snap1)
-            {
-                try
-                {
-                    using var p = Process.GetProcessById(kv.Key);
-                    double dCpuMs = (p.TotalProcessorTime - kv.Value.Cpu).TotalMilliseconds;
-                    double cpuPct = Math.Clamp((dCpuMs / (elapsedMs * _cpuCount)) * 100.0, 0, 100);
-                    if (cpuPct >= 0.4)
-                    {
-                        var info = new PerfCulpritInfo(kv.Value.Name, kv.Key, Math.Round(cpuPct, 1), Math.Round(kv.Value.RamMb, 0));
-                        if (!merged.TryGetValue(kv.Key, out var existing) || info.CpuPct > existing.CpuPct)
-                        {
-                            merged[kv.Key] = info;
-                        }
-                    }
-                }
-                catch { }
-            }
-        }
-        catch { }
-
+        // Zero-FPS-tax: attribution uses only cached suspect PIDs (no full Process.GetProcesses() sweep, no sampling sleep).
         return merged.Values
             .OrderByDescending(c => c.CpuPct)
             .ThenByDescending(c => c.RamMb)
