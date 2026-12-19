@@ -260,6 +260,10 @@ internal sealed class ZeroFrameMonitorWidget : Form
             }
             _onVisibilityChanged(Visible);
         };
+
+        // Ensure the Win32 handle exists even when starting hidden (OnlyShowInGame=true),
+        // so background TelemetryService snapshots can BeginInvoke to auto-show the widget on game launch.
+        CreateHandle();
     }
 
     protected override bool ShowWithoutActivation => true;
