@@ -231,6 +231,7 @@ internal static class SupportedGameDetector
     private static readonly object ScanLock = new();
     private static long _lastScanTickMs = -10000;
     private static string? _lastDetectedProcess;
+    private static int? _lastDetectedPid;
 
     public static bool IsSupportedProcess(string? processName)
     {
@@ -258,21 +259,25 @@ internal static class SupportedGameDetector
         };
     }
 
+    public static string? DetectRunningProcess(bool forceFresh = false) =>
+        DetectRunningProcessWithPid(forceFresh).ProcessExe;
+
     /// <summary>
     /// Scans running processes against the allowlist (throttled to at most once every 3s unless forceFresh).
-    /// Returns the canonical exe name (e.g. "Overwatch.exe") or null.
+    /// Returns the canonical exe name (e.g. "Overwatch.exe") and its PID, or (null, null).
     /// </summary>
-    public static string? DetectRunningProcess(bool forceFresh = false)
+    public static (string? ProcessExe, int? Pid) DetectRunningProcessWithPid(bool forceFresh = false)
     {
         lock (ScanLock)
         {
             long now = Environment.TickCount64;
             if (!forceFresh && now - _lastScanTickMs < 3000)
             {
-                return _lastDetectedProcess;
+                return (_lastDetectedProcess, _lastDetectedPid);
             }
             _lastScanTickMs = now;
             string? found = null;
+            int? foundPid = null;
             Process[]? procs = null;
             try
             {
@@ -285,6 +290,7 @@ internal static class SupportedGameDetector
                         if (ByStem.TryGetValue(name, out var entry))
                         {
                             found = entry.ProcessExe;
+                            foundPid = procs[i].Id;
                             break;
                         }
                     }
@@ -309,8 +315,45 @@ internal static class SupportedGameDetector
                 }
             }
             _lastDetectedProcess = found;
-            return found;
+            _lastDetectedPid = foundPid;
+            return (found, foundPid);
         }
+    }
+
+    /// <summary>
+    /// Lightweight targeted lookup for the PID of a known game process name (no full-system scan).
+    /// </summary>
+    public static int? FindProcessId(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName)) return null;
+        string stem = Path.GetFileNameWithoutExtension(processName.Trim());
+        if (string.IsNullOrEmpty(stem)) return null;
+
+        Process[]? procs = null;
+        try
+        {
+            procs = Process.GetProcessesByName(stem);
+            for (int i = 0; i < procs.Length; i++)
+            {
+                try
+                {
+                    if (procs[i].Id > 0) return procs[i].Id;
+                }
+                catch { }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (procs != null)
+            {
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    try { procs[i].Dispose(); } catch { }
+                }
+            }
+        }
+        return null;
     }
 }
 
@@ -326,6 +369,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     internal static readonly TimeSpan NotRecordingGracePeriod = TimeSpan.FromSeconds(12);
     private readonly string _baseUrl;
     private readonly SharedRtssReader _rtssReader;
+    private readonly DxgiEtwFpsReader _etwReader = new();
     private readonly ZeroFramePerfLogger _perfLogger;
     private readonly GameBoostService _gameBoost;
     private readonly Func<int?> _getControllerPid;
@@ -336,17 +380,25 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     private readonly List<FpsSample> _history = new(HistoryCapacity);
 
     private WidgetTelemetrySnapshot _latest = new();
-    // Lightweight mid-game control state (ultra mode + webcam), refreshed at most every 10s and only while a widget is visible.
+    // Lightweight mid-game control state (ultra mode + webcam + quality preset), refreshed at most every 10s and only while a widget is visible.
     private volatile bool _controlStateWanted;
     private long _lastAuxTickMs = -100000;
     private bool _auxUltra;
     private bool _auxWebcamEnabled;
     private string? _auxWebcamDevice;
+    private volatile string _cachedQualityPreset = "ultra_light_0fps";
+    private volatile string _cachedFeedbackStyle = "voice";
+    private long _lastFeedbackSettingsTickMs = -100000;
 
-    /// <summary>Widget sets this while visible so ultra/webcam state is polled (cheap, throttled).</summary>
+    /// <summary>Cached capture feedback style ("voice" | "chimes" | "off"), updated from /api/settings and queueAlert.</summary>
+    public string CaptureFeedbackStyle => _cachedFeedbackStyle;
+
+    /// <summary>Widget sets this while visible so ultra/webcam/quality state is polled (cheap, throttled).</summary>
     public void SetControlStateWanted(bool wanted) => _controlStateWanted = wanted;
-    /// <summary>Force the next poll to re-read ultra/webcam state (after a control click).</summary>
+    /// <summary>Force the next poll to re-read ultra/webcam/quality state (after a control click).</summary>
     public void InvalidateControlState() => Interlocked.Exchange(ref _lastAuxTickMs, -100000);
+    /// <summary>Alias to trigger a slow-poll refresh on the next telemetry cycle.</summary>
+    public void ForceRefreshSlowPoll() => InvalidateControlState();
     private volatile string _telemetryMode = "monitor_and_store";
     private volatile bool _diagnosticWatchActive;
     private volatile bool _notRecordingAlertEnabled = true;
@@ -357,6 +409,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     private DateTime? _recStartedUtc;
     private bool _wasRecording;
     private int _consecutivePollFailures;
+    private int _consecutiveRtssNullPolls;
     private bool _disposed;
 
     public event Action<WidgetTelemetrySnapshot, bool>? SnapshotUpdated;
@@ -382,6 +435,11 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         };
         _telemetryMode = normalized;
         _perfLogger.SetEnabled(normalized == "monitor_and_store" || _diagnosticWatchActive);
+        if (normalized == "zero_impact" && !_diagnosticWatchActive)
+        {
+            _consecutiveRtssNullPolls = 0;
+            _etwReader.Stop();
+        }
     }
 
     public ZeroFrameTelemetryService(
@@ -465,6 +523,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
 
         var rtss = readRtss ? _rtssReader.TryReadActiveGame() : null;
         bool rtssRunning = readRtss && (rtss != null || _rtssReader.IsConnected);
+        int? activePid = null;
         var next = new WidgetTelemetrySnapshot { Rtss = rtss };
 
         try
@@ -488,6 +547,10 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             {
                 next.ActiveProcess = GetNullableStr(gw, "activeProcess");
                 next.ControllerGameActive = string.Equals(GetNullableStr(gw, "state"), "GAME_ACTIVE", StringComparison.OrdinalIgnoreCase);
+                if (gw.TryGetProperty("activePid", out var pidEl) && pidEl.ValueKind == JsonValueKind.Number && pidEl.TryGetInt32(out int parsedPid) && parsedPid > 0)
+                {
+                    activePid = parsedPid;
+                }
             }
 
             if (root.TryGetProperty("matchDetector", out var md) && md.ValueKind == JsonValueKind.Object)
@@ -579,6 +642,12 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                         long? kickEp = qa.TryGetProperty("kickEpoch", out var keEl) && keEl.ValueKind == JsonValueKind.Number
                             ? keEl.GetInt64()
                             : null;
+                        string? rawFeedbackStyle = GetNullableStr(qa, "feedbackStyle");
+                        if (!string.IsNullOrWhiteSpace(rawFeedbackStyle))
+                        {
+                            _cachedFeedbackStyle = QueueAlertDesktopActions.NormalizeFeedbackStyle(rawFeedbackStyle, _cachedFeedbackStyle);
+                        }
+                        string resolvedFeedbackStyle = QueueAlertDesktopActions.NormalizeFeedbackStyle(rawFeedbackStyle, _cachedFeedbackStyle);
                         var alertPayload = new DesktopQueueAlertPayload(
                             seq,
                             GetStr(qa, "kind", "match_found"),
@@ -593,7 +662,8 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                             GetBool(qa, "autoFocus", false),
                             remSec,
                             kickEp,
-                            createdUtc
+                            createdUtc,
+                            resolvedFeedbackStyle
                         );
                         try { QueueAlertReceived?.Invoke(alertPayload); } catch { }
                     }
@@ -670,20 +740,37 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             next.Rtss = null;
         }
 
-        if (next.ControllerOnline && _controlStateWanted)
+        if (next.ControllerOnline)
         {
             long nowMs = Environment.TickCount64;
-            if (nowMs - Interlocked.Read(ref _lastAuxTickMs) >= 10000)
+            bool refreshAux = _controlStateWanted && (nowMs - Interlocked.Read(ref _lastAuxTickMs) >= 10000);
+            bool refreshFeedbackSettings = refreshAux || (nowMs - Interlocked.Read(ref _lastFeedbackSettingsTickMs) >= 15000);
+            if (refreshFeedbackSettings)
             {
-                Interlocked.Exchange(ref _lastAuxTickMs, nowMs);
+                Interlocked.Exchange(ref _lastFeedbackSettingsTickMs, nowMs);
                 try
                 {
                     using var sDoc = JsonDocument.Parse(await _http.GetStringAsync($"{_baseUrl}/api/settings", ct));
                     if (sDoc.RootElement.TryGetProperty("settings", out var sObj) && sObj.ValueKind == JsonValueKind.Object)
+                    {
                         _auxUltra = GetBool(sObj, "maxFpsSuspendOcrInMatch");
+                        string? fs = GetNullableStr(sObj, "captureFeedbackStyle");
+                        if (!string.IsNullOrWhiteSpace(fs))
+                        {
+                            _cachedFeedbackStyle = QueueAlertDesktopActions.NormalizeFeedbackStyle(fs, _cachedFeedbackStyle);
+                        }
+                        else if (sObj.TryGetProperty("captureFeedbackChimes", out var cfc) && cfc.ValueKind == JsonValueKind.False)
+                        {
+                            _cachedFeedbackStyle = "off";
+                        }
+                    }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch { }
+            }
+            if (refreshAux)
+            {
+                Interlocked.Exchange(ref _lastAuxTickMs, nowMs);
                 try
                 {
                     using var wDoc = JsonDocument.Parse(await _http.GetStringAsync($"{_baseUrl}/api/capture/av/webcam", ct));
@@ -695,24 +782,69 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch { }
+                try
+                {
+                    using var vDoc = JsonDocument.Parse(await _http.GetStringAsync($"{_baseUrl}/api/capture/video-settings", ct));
+                    string? qp = GetNullableStr(vDoc.RootElement, "qualityPreset");
+                    if (!string.IsNullOrWhiteSpace(qp))
+                    {
+                        _cachedQualityPreset = qp;
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch { }
             }
         }
         next.CaptureMode = next.Mode;
         next.UltraGamingMode = _auxUltra;
         next.WebcamEnabled = _auxWebcamEnabled;
         next.WebcamDevice = _auxWebcamDevice;
+        next.QualityPreset = _cachedQualityPreset;
 
         // Local supported-game fallback: guarantees instant widget auto-show & safeguard tracking
         // even when a game (e.g. Overwatch.exe) was launched BEFORE ZeroFrame, while the Node
         // controller is still booting/offline, or while TelemetryMode == "zero_impact" (no RTSS).
         if (string.IsNullOrEmpty(next.ActiveProcess))
         {
-            string? localGame = SupportedGameDetector.DetectRunningProcess();
+            var (localGame, localPid) = SupportedGameDetector.DetectRunningProcessWithPid();
             if (!string.IsNullOrEmpty(localGame))
             {
                 next.ActiveProcess = localGame;
+                activePid ??= localPid;
             }
         }
+
+        // Vanguard-safe DXGI ETW fallback:
+        // Keep ETW completely dormant (0% CPU) whenever idle, in zero_impact mode, or when RTSS works (e.g. OW2 / THE FINALS).
+        // Activate only when a game is running and RTSS returns null for >= 2 consecutive polls (e.g. VALORANT).
+        if (!readRtss || string.IsNullOrEmpty(next.ActiveProcess))
+        {
+            _consecutiveRtssNullPolls = 0;
+            _etwReader.Stop();
+        }
+        else if (next.Rtss != null)
+        {
+            _consecutiveRtssNullPolls = 0;
+            _etwReader.Stop();
+        }
+        else
+        {
+            _consecutiveRtssNullPolls++;
+            if (_consecutiveRtssNullPolls >= 2)
+            {
+                int? targetPid = activePid ?? SupportedGameDetector.FindProcessId(next.ActiveProcess);
+                if (targetPid.HasValue && targetPid.Value > 0)
+                {
+                    _etwReader.EnsureStartedForProcess(targetPid.Value, next.ActiveProcess);
+                    var etwReading = _etwReader.TryRead(targetPid.Value, next.ActiveProcess);
+                    if (etwReading != null)
+                    {
+                        next.Rtss = etwReading;
+                    }
+                }
+            }
+        }
+        next.EtwPermissionRequired = _etwReader.PermissionRequired;
 
         // Unmissable "Not Recording / OBS Not Armed" safeguard tracking:
         // Fires once per game session if a supported game is active for > 12s and OBS is offline/unarmed.
@@ -763,9 +895,10 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         }
 
         // Honest FPS separation: NEVER substitute OBS's 60 fps canvas rate as game FPS!
-        // Only record real game FPS/frametime samples from RTSS shared memory.
-        double sampleFps = rtss != null ? rtss.Fps : 0;
-        double sampleFt = rtss != null ? rtss.FrameTimeMs : 0;
+        // Only record real game FPS/frametime samples from RTSS shared memory or Vanguard-safe DXGI ETW.
+        var activeReading = next.Rtss;
+        double sampleFps = activeReading != null ? activeReading.Fps : 0;
+        double sampleFt = activeReading != null ? activeReading.FrameTimeMs : 0;
         List<FpsSample>? completedHistory = null;
         double completedDurSec = 0;
 
@@ -786,14 +919,15 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             }
             _wasRecording = next.RecordingActive;
 
-            if (readRtss && rtss != null && sampleFps > 1.0)
+            if (readRtss && activeReading != null && sampleFps > 1.0)
             {
                 _history.Add(new FpsSample
                 {
                     Fps = sampleFps,
                     FrameTimeMs = sampleFt > 0.05 ? sampleFt : (1000.0 / sampleFps),
                     RecordingActive = next.RecordingActive,
-                    FromRtss = true
+                    FromRtss = true,
+                    Source = activeReading.Source
                 });
                 if (_history.Count > HistoryCapacity)
                 {
@@ -815,7 +949,8 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                 next.RecordingActive,
                 next.ObsFps,
                 next.RenderLagPct,
-                next.ActiveProcess
+                next.ActiveProcess,
+                next.Rtss
             );
         }
 
@@ -867,7 +1002,9 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         double? deltaPct = recOffAvg.HasValue && recOffAvg.Value > 1
             ? ((recOnAvg - recOffAvg.Value) / recOffAvg.Value) * 100.0
             : null;
-        string source = "RTSS";
+        string source = onSamples.Any(s => string.Equals(s.Source, "etw", StringComparison.OrdinalIgnoreCase))
+            ? "ETW"
+            : "RTSS";
 
         _ = Task.Run(async () =>
         {
@@ -929,6 +1066,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         _disposed = true;
         _cts.Cancel();
         try { _loopTask.Wait(800); } catch { }
+        _etwReader.Dispose();
         _http.Dispose();
         _cts.Dispose();
     }

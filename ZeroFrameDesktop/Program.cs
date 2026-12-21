@@ -974,6 +974,17 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         else if (hotkeyId == HotkeyMessageWindow.IdF10) _ = TriggerBookmarkAsync();
     }
 
+    private void PlayWarningChimeIfEnabled()
+    {
+        if (_telemetry.CaptureFeedbackStyle != "off")
+        {
+            QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
+        }
+    }
+
+    private string? _lastManualRecCueStyle;
+    private long _lastManualRecCueTickMs = -100000;
+
     private async Task TriggerSaveReplayAsync()
     {
         try
@@ -1003,18 +1014,18 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
                 {
                     // keep fallback message
                 }
-                QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
+                PlayWarningChimeIfEnabled();
                 ShowBalloon("ZeroFrame", errMsg);
             }
         }
         catch (TaskCanceledException)
         {
-            QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
+            PlayWarningChimeIfEnabled();
             ShowBalloon("ZeroFrame", "Save replay timed out — OBS may still be writing the clip.");
         }
         catch
         {
-            QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
+            PlayWarningChimeIfEnabled();
             ShowBalloon("ZeroFrame", "Could not reach capture controller.");
         }
     }
@@ -1046,7 +1057,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
                 {
                     // keep fallback message
                 }
-                QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
+                PlayWarningChimeIfEnabled();
                 _pendingArmBalloonActive = false;
                 ShowBalloon("ZeroFrame", errMsg, ToolTipIcon.Warning);
                 return;
@@ -1068,11 +1079,21 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             {
                 // keep default
             }
+            string cueStyle = recordingActive ? "rec_start" : "rec_stop";
+            _lastManualRecCueStyle = cueStyle;
+            _lastManualRecCueTickMs = Environment.TickCount64;
+            QueueAlertDesktopActions.PlayCaptureFeedbackAsync(
+                cueStyle,
+                _telemetry.CaptureFeedbackStyle,
+                urgent: false,
+                playChimeFlag: true,
+                kind: recordingActive ? "recording_started" : "recording_stopped"
+            );
             ShowBalloon("ZeroFrame", recordingActive ? "Recording started" : "Recording stopped");
         }
         catch (Exception ex)
         {
-            QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
+            PlayWarningChimeIfEnabled();
             _pendingArmBalloonActive = false;
             ShowBalloon("ZeroFrame", $"Could not reach capture controller: {ex.Message}", ToolTipIcon.Warning);
         }
@@ -1136,7 +1157,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             // On success, the controller emits structured clip_saved feedback honoring user chime/toast toggles.
             if (!resp.IsSuccessStatusCode)
             {
-                QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
+                PlayWarningChimeIfEnabled();
                 ShowBalloon("ZeroFrame", "Bookmark failed — check ZeroFrame controller.");
             }
         }
@@ -1275,9 +1296,32 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     {
         try
         {
-            if (alert.PlayChime)
+            string feedbackStyle = QueueAlertDesktopActions.NormalizeFeedbackStyle(
+                alert.FeedbackStyle,
+                _telemetry.CaptureFeedbackStyle
+            );
+            string normalizedStyle = (alert.ChimeStyle ?? "").Trim().ToLowerInvariant();
+            string normalizedKind = (alert.Kind ?? "").Trim().ToLowerInvariant();
+            bool isRecCue = normalizedStyle is "rec_start" or "rec_stop"
+                || normalizedKind is "recording_started" or "recording_stopped";
+            string recCueKey = normalizedStyle is "rec_start" or "rec_stop"
+                ? normalizedStyle
+                : (normalizedKind == "recording_started" ? "rec_start" : "rec_stop");
+            bool isTestAlert = alert.Body.StartsWith("Test", StringComparison.OrdinalIgnoreCase);
+            bool suppressDuplicateManualRecAudio = isRecCue
+                && !isTestAlert
+                && string.Equals(_lastManualRecCueStyle, recCueKey, StringComparison.Ordinal)
+                && (Environment.TickCount64 - _lastManualRecCueTickMs) < 7000;
+
+            if (!suppressDuplicateManualRecAudio)
             {
-                QueueAlertDesktopActions.PlayLocalChimeAsync(alert.UrgentChime, alert.ChimeStyle);
+                QueueAlertDesktopActions.PlayCaptureFeedbackAsync(
+                    alert.ChimeStyle,
+                    feedbackStyle,
+                    alert.UrgentChime,
+                    alert.PlayChime,
+                    alert.Kind
+                );
             }
             if (alert.AutoFocus && !string.IsNullOrWhiteSpace(alert.ActiveProcess))
             {

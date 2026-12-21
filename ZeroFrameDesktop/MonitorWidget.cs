@@ -56,7 +56,12 @@ internal sealed class WidgetPreferences
     }
 }
 
-internal sealed record RtssReading(string AppName, double Fps, double FrameTimeMs);
+internal sealed record RtssReading(
+    string AppName,
+    double Fps,
+    double FrameTimeMs,
+    string Source = "rtss",
+    double? Low1PctFps = null);
 
 internal sealed record WidgetTroubleshootResult(
     string Action,
@@ -72,6 +77,7 @@ internal readonly struct FpsSample
     public double FrameTimeMs { get; init; }
     public bool RecordingActive { get; init; }
     public bool FromRtss { get; init; }
+    public string Source { get; init; }
 }
 
 internal sealed class AudioTrackLevel
@@ -122,6 +128,8 @@ internal sealed class WidgetTelemetrySnapshot
     public string CaptureMode { get; set; } = "full_match";
     /// <summary>Mirrors settings.maxFpsSuspendOcrInMatch (ultra-light gaming mode).</summary>
     public bool UltraGamingMode { get; set; }
+    /// <summary>"ultra_light_0fps" | "balanced" | "high" | "compact" | "low"</summary>
+    public string QualityPreset { get; set; } = "ultra_light_0fps";
     public bool WebcamEnabled { get; set; }
     public string? WebcamDevice { get; set; }
     /// <summary>True when a supported game has been active > 12s while controller/OBS is offline or neither REC nor Replay is active.</summary>
@@ -130,6 +138,8 @@ internal sealed class WidgetTelemetrySnapshot
     public string? NotRecordingAlertKind { get; set; }
     /// <summary>True when Studio Diagnostic Watch is armed/recording (temporarily forces PerfLogger & RTSS on without overwriting prefs).</summary>
     public bool DiagnosticWatchActive { get; set; }
+    /// <summary>True when DXGI ETW fallback could not start due to ERROR_ACCESS_DENIED (requires elevation or Performance Log Users group).</summary>
+    public bool EtwPermissionRequired { get; set; }
 }
 
 /// <summary>
@@ -727,14 +737,14 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
     private bool HasActiveNotRecordingBanner() => _snap.NotRecordingAlertActive;
 
-    private const int ControlsGridHeight = 54;
+    private const int ControlsGridHeight = 82;
 
     private int ComputeDesiredHeight()
     {
         int extra = 0;
         if (HasActiveNotRecordingBanner()) extra += 32;
         if (HasActiveInactivityBanner()) extra += 30;
-        // Mid-game 2x2 control grid: 2 rows x 24px + 6px row gap + 6px lead-in spacing
+        // Mid-game 3x2 control grid: 3 rows x 24px + 2 x 5px row gaps + 6px lead-in spacing
         if (_prefs.ShowQuickActions) extra += ControlsGridHeight + 6;
         if (IsZeroImpact()) return 90 + extra;
         if (_prefs.CompactMode) return 108 + extra;
@@ -987,7 +997,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
                     Fps = sampleFps,
                     FrameTimeMs = sampleFt,
                     RecordingActive = next.RecordingActive,
-                    FromRtss = true
+                    FromRtss = true,
+                    Source = next.Rtss.Source
                 });
                 if (_history.Count > HistoryCapacity)
                 {
@@ -1109,6 +1120,9 @@ internal sealed class ZeroFrameMonitorWidget : Form
                 break;
             case "toggle_ultra":
                 _ = ToggleUltraModeAsync();
+                break;
+            case "cycle_quality":
+                _ = CycleQualityPresetAsync();
                 break;
             case "toggle_cam":
                 _ = ToggleWebcamAsync();
@@ -1408,8 +1422,9 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
         double curFps = activeRtss?.Fps ?? _snap.ObsFps;
         double curFt = activeRtss?.FrameTimeMs ?? _snap.ObsFrameTimeMs;
+        bool isEtw = activeRtss != null && string.Equals(activeRtss.Source, "etw", StringComparison.OrdinalIgnoreCase);
         string fpsText = curFps > 0.1 ? $"{curFps:F0}" : "--";
-        string unitText = activeRtss != null ? "FPS" : "OBS";
+        string unitText = activeRtss != null ? (isEtw ? "ETW" : "FPS") : "OBS";
 
         using var txt = new SolidBrush(ColText);
         using var mut = new SolidBrush(ColMuted);
@@ -1462,13 +1477,15 @@ internal sealed class ZeroFrameMonitorWidget : Form
         using var mut = new SolidBrush(ColMuted);
         using var dim = new SolidBrush(ColDim);
 
+        bool isLiveEtw = _snap.Rtss != null && string.Equals(_snap.Rtss.Source, "etw", StringComparison.OrdinalIgnoreCase);
+        bool isCachedEtw = usingCachedRtss && _lastRtss != null && string.Equals(_lastRtss.Source, "etw", StringComparison.OrdinalIgnoreCase);
         string heroStr = curFps > 0.1 ? $"{curFps:F0}" : "--";
         g.DrawString(heroStr, _fHero, txt, x + 10, y + 6);
         float heroW = g.MeasureString(heroStr, _fHero).Width;
         string unitTag = _snap.Rtss != null
-            ? "GAME FPS"
+            ? (isLiveEtw ? "FPS · ETW" : "GAME FPS")
             : usingCachedRtss
-                ? "LAST GAME"
+                ? (isCachedEtw ? "LAST · ETW" : "LAST GAME")
                 : "OBS";
         using (var unitBrush = new SolidBrush(_snap.Rtss != null ? ColGreen : (usingCachedRtss ? ColAmber : ColMuted)))
         {
@@ -1477,7 +1494,14 @@ internal sealed class ZeroFrameMonitorWidget : Form
         g.DrawString(curFt > 0.01 ? $"{curFt:F2} ms" : "waiting", _fMono, dim, x + 10 + heroW, y + 26);
 
         // Right-aligned source / 1-click Launch RTSS pill & AVG/LOW
-        if (activeRtss == null && _rtssInstalled && !_rtssRunning)
+        if (activeRtss == null && _snap.EtwPermissionRequired)
+        {
+            string srcTag = "ETW · Admin Needed";
+            float srcW = g.MeasureString(srcTag, _fSmall).Width;
+            using var srcBrush = new SolidBrush(ColAmber);
+            g.DrawString(srcTag, _fSmall, srcBrush, x + w - srcW - 10, y + 8);
+        }
+        else if (activeRtss == null && _rtssInstalled && !_rtssRunning)
         {
             var rtssRect = new Rectangle(x + w - 92, y + 7, 82, 18);
             DrawActionButton(g, rtssRect, "Start RTSS", "launch_rtss", false);
@@ -1485,12 +1509,14 @@ internal sealed class ZeroFrameMonitorWidget : Form
         else
         {
             string srcTag = _snap.Rtss != null
-                ? $"RTSS · {TrimLabel(_snap.Rtss.AppName, 16)}"
+                ? (isLiveEtw
+                    ? $"ETW · {TrimLabel(_snap.Rtss.AppName, 16)}"
+                    : $"RTSS · {TrimLabel(_snap.Rtss.AppName, 16)}")
                 : usingCachedRtss
-                    ? "RTSS · Alt-Tabbed"
+                    ? (isCachedEtw ? "ETW · Alt-Tabbed" : "RTSS · Alt-Tabbed")
                     : (_snap.ObsConnected ? "OBS Capture" : "No Signal");
             float srcW = g.MeasureString(srcTag, _fSmall).Width;
-            using var srcBrush = new SolidBrush(_snap.Rtss != null ? ColBlue : ColMuted);
+            using var srcBrush = new SolidBrush(_snap.Rtss != null ? (isLiveEtw ? ColGreen : ColBlue) : ColMuted);
             g.DrawString(srcTag, _fSmall, srcBrush, x + w - srcW - 10, y + 8);
         }
 
@@ -1515,9 +1541,15 @@ internal sealed class ZeroFrameMonitorWidget : Form
         {
             footer = $"REC ON avg {avgRecOn.Value:F0} fps  ·  Red = Recording  ·  Green = Idle";
         }
+        else if (_snap.Rtss == null && _snap.EtwPermissionRequired)
+        {
+            footer = "DXGI ETW needs Admin or Performance Log Users group";
+        }
         else if (_snap.Rtss == null)
         {
-            footer = "Click 'Start RTSS' above for live 320 Hz OW2 game FPS";
+            footer = _rtssRunning && !string.IsNullOrEmpty(_snap.ActiveProcess)
+                ? "Waiting for game FPS via DXGI ETW (anti-cheat safe)..."
+                : "Click 'Start RTSS' above for live 320 Hz OW2 game FPS";
         }
         else
         {
@@ -1803,12 +1835,30 @@ internal sealed class ZeroFrameMonitorWidget : Form
         return Task.Run(() => SendControlAsync(HttpMethod.Post, "/api/capture/mode", $"{{\"mode\":\"{next}\"}}"));
     }
 
-    /// <summary>2x2 mid-game control grid (54px): Capture mode, Primary action (Save Clip / Start-Stop Rec), Webcam, FPS telemetry log.</summary>
+    private Task CycleQualityPresetAsync()
+    {
+        string next = _snap.QualityPreset switch
+        {
+            "ultra_light_0fps" => "balanced",
+            "balanced" => "high",
+            _ => "ultra_light_0fps"
+        };
+        _snap.QualityPreset = next;
+        Invalidate();
+        return Task.Run(async () =>
+        {
+            await SendControlAsync(HttpMethod.Post, "/api/capture/video-settings", $"{{\"qualityPreset\":\"{next}\"}}").ConfigureAwait(false);
+            _telemetry.ForceRefreshSlowPoll();
+        });
+    }
+
+    /// <summary>3x2 mid-game control grid (82px): Capture mode, Primary action (Save Clip / Start-Stop Rec), Webcam, FPS telemetry log, Ultra FPS, Quality preset.</summary>
     private void DrawMidGameControls(Graphics g, int x, int y, int w)
     {
-        int gap = 6, pillH = 24;
+        int gap = 6, rowGap = 5, pillH = 24;
         int pillW = (w - gap) / 2;
-        int row2 = y + pillH + gap;
+        int row2 = y + pillH + rowGap;
+        int row3 = row2 + pillH + rowGap;
 
         string modeLabel = _snap.CaptureMode switch
         {
@@ -1845,6 +1895,25 @@ internal sealed class ZeroFrameMonitorWidget : Form
                 _ => "FPS Log: Save"
             };
         DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, row2, pillW, pillH), fpsLabel, "cycle_fps", !IsZeroImpact() || _snap.DiagnosticWatchActive, ColBlue);
+
+        bool ultra = _snap.UltraGamingMode;
+        DrawAlertTogglePill(g, new Rectangle(x, row3, pillW, pillH), ultra ? "Ultra FPS: ON" : "Ultra FPS: OFF", "toggle_ultra", true, ultra ? ColGreen : ColAmber);
+
+        string qualLabel = _snap.QualityPreset switch
+        {
+            "balanced" => "Qual: Balanced",
+            "high" => "Qual: High",
+            "compact" => "Qual: Compact",
+            "low" => "Qual: Low",
+            _ => "Qual: Ultra-Light"
+        };
+        Color qualCol = _snap.QualityPreset switch
+        {
+            "balanced" => ColBlue,
+            "high" => ColAmber,
+            _ => ColGreen
+        };
+        DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, row3, pillW, pillH), qualLabel, "cycle_quality", true, qualCol);
     }
 
     private void DrawQuickActionsModule(Graphics g, int x, int y, int w)

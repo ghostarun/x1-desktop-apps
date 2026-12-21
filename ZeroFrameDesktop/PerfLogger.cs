@@ -98,6 +98,8 @@ internal sealed class ZeroFramePerfLogger : IDisposable
     private double _obsFps;
     private double _obsRenderLagPct;
     private string? _controllerActiveGame;
+    private RtssReading? _externalFallbackReading;
+    private DateTime _externalFallbackAtUtc = DateTime.MinValue;
 
     private int _samplesLogged;
     private int _dropCount;
@@ -151,7 +153,7 @@ internal sealed class ZeroFramePerfLogger : IDisposable
         }
     }
 
-    public void UpdateExternalState(bool obsConnected, bool recordingActive, double obsFps, double renderLagPct, string? activeGame)
+    public void UpdateExternalState(bool obsConnected, bool recordingActive, double obsFps, double renderLagPct, string? activeGame, RtssReading? fallbackReading = null)
     {
         _obsConnected = obsConnected;
         _recordingActive = recordingActive;
@@ -160,6 +162,8 @@ internal sealed class ZeroFramePerfLogger : IDisposable
             _obsFps = obsFps;
             _obsRenderLagPct = renderLagPct;
             _controllerActiveGame = activeGame;
+            _externalFallbackReading = fallbackReading;
+            _externalFallbackAtUtc = fallbackReading != null ? DateTime.UtcNow : DateTime.MinValue;
         }
     }
 
@@ -193,6 +197,7 @@ internal sealed class ZeroFramePerfLogger : IDisposable
     {
         var nowUtc = DateTime.UtcNow;
         var rtss = _rtssReader.TryReadActiveGame();
+        RtssReading? activeReading = rtss;
         double sysCpu = SampleSystemCpuPct();
         double ramPct = SampleRamUsedPct();
 
@@ -201,14 +206,19 @@ internal sealed class ZeroFramePerfLogger : IDisposable
         double obsFps;
         lock (_stateLock)
         {
-            activeGame = rtss?.AppName ?? _controllerActiveGame;
+            if (activeReading == null && _externalFallbackReading != null &&
+                (nowUtc - _externalFallbackAtUtc).TotalSeconds <= 10.0)
+            {
+                activeReading = _externalFallbackReading;
+            }
+            activeGame = activeReading?.AppName ?? _controllerActiveGame;
             obsRenderLag = _obsRenderLagPct;
             obsFps = _obsFps;
             _sysCpuPct = sysCpu;
             _ramUsedPct = ramPct;
         }
 
-        bool gameRunning = rtss != null || !string.IsNullOrEmpty(activeGame);
+        bool gameRunning = activeReading != null || !string.IsNullOrEmpty(activeGame);
         if (!gameRunning)
         {
             bool justExited = _wasGameRunning;
@@ -280,8 +290,8 @@ internal sealed class ZeroFramePerfLogger : IDisposable
         _wasGameForeground = isGameFg;
         if (isGameFg) _lastForegroundGame = activeGame;
 
-        double currentFps = rtss != null ? rtss.Fps : obsFps;
-        double currentFt = rtss != null ? rtss.FrameTimeMs : (obsFps > 1 ? 1000.0 / obsFps : 0);
+        double currentFps = activeReading != null ? activeReading.Fps : obsFps;
+        double currentFt = activeReading != null ? activeReading.FrameTimeMs : (obsFps > 1 ? 1000.0 / obsFps : 0);
         if (currentFps < 1.0) return;
 
         double baseline;
@@ -306,7 +316,7 @@ internal sealed class ZeroFramePerfLogger : IDisposable
                     if (baseline >= 70.0)
                     {
                         dropPct = ((baseline - currentFps) / baseline) * 100.0;
-                        if (dropPct >= 25.0 || (rtss != null && currentFt >= 22.0 && baseline >= 100.0))
+                        if (dropPct >= 25.0 || (activeReading != null && currentFt >= 22.0 && baseline >= 100.0))
                         {
                             isDrop = true;
                         }
@@ -386,7 +396,7 @@ internal sealed class ZeroFramePerfLogger : IDisposable
             fg = isGameFg,
             fps = Math.Round(currentFps, 1),
             ftMs = Math.Round(currentFt, 2),
-            src = rtss != null ? "rtss" : "obs",
+            src = activeReading != null ? activeReading.Source : "obs",
             rec = recOn,
             lagPct = Math.Round(obsRenderLag, 4),
             cpu = Math.Round(sysCpu, 1),

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Media;
+using System.Reflection;
 using System.Runtime.InteropServices;
 
 namespace ZeroFrameDesktop;
@@ -18,12 +19,14 @@ internal sealed record DesktopQueueAlertPayload(
     bool AutoFocus,
     int? RemainingSec,
     long? KickEpoch,
-    DateTime CreatedAtUtc
+    DateTime CreatedAtUtc,
+    string? FeedbackStyle = null
 );
 
 /// <summary>
 /// 100% Read-Only Desktop Alert Actions for Match Found & OW2 Inactivity Warnings.
 /// - Synthesizes crisp Windows audio chimes in memory (plays even when game audio is muted).
+/// - Zero-dependency spoken cues via built-in Windows SAPI COM (background thread, zero focus steal).
 /// - Opt-in Auto-Focus uses standard Win32 ShowWindow/SetForegroundWindow/FlashWindowEx ONLY
 ///   (strictly ZERO keyboard/mouse input injection and ZERO game memory hooks).
 /// </summary>
@@ -32,6 +35,12 @@ internal static class QueueAlertDesktopActions
     private const int SwRestore = 9;
     private const uint FlashwAll = 3;
     private const uint FlashwTimerNoFg = 12;
+    private const int SvsFlagsAsync = 1;
+    private const int SvsfPurgeBeforeSpeak = 2;
+
+    private static readonly object _sapiLock = new();
+    private static object? _sapiVoice;
+    private static bool _sapiUnavailable;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FLASHWINFO
@@ -58,6 +67,97 @@ internal static class QueueAlertDesktopActions
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
+
+    public static string NormalizeFeedbackStyle(string? raw, string fallback = "voice")
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        return raw.Trim().ToLowerInvariant() switch
+        {
+            "voice" => "voice",
+            "chimes" or "chime" => "chimes",
+            "off" or "none" or "mute" or "muted" => "off",
+            _ => fallback,
+        };
+    }
+
+    public static void SpeakAsync(string phrase)
+    {
+        if (string.IsNullOrWhiteSpace(phrase)) return;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                lock (_sapiLock)
+                {
+                    if (_sapiUnavailable) return;
+                    if (_sapiVoice == null)
+                    {
+                        var sapiType = Type.GetTypeFromProgID("SAPI.SpVoice");
+                        if (sapiType == null)
+                        {
+                            _sapiUnavailable = true;
+                            return;
+                        }
+                        _sapiVoice = Activator.CreateInstance(sapiType);
+                        if (_sapiVoice == null)
+                        {
+                            _sapiUnavailable = true;
+                            return;
+                        }
+                        sapiType.InvokeMember("Rate", BindingFlags.SetProperty, null, _sapiVoice, new object[] { 1 });
+                        sapiType.InvokeMember("Volume", BindingFlags.SetProperty, null, _sapiVoice, new object[] { 85 });
+                    }
+                    _sapiVoice.GetType().InvokeMember(
+                        "Speak",
+                        BindingFlags.InvokeMethod,
+                        null,
+                        _sapiVoice,
+                        new object[] { phrase, SvsFlagsAsync | SvsfPurgeBeforeSpeak }
+                    );
+                }
+            }
+            catch
+            {
+                lock (_sapiLock)
+                {
+                    _sapiVoice = null;
+                }
+            }
+        });
+    }
+
+    public static void PlayCaptureFeedbackAsync(
+        string? chimeStyle,
+        string? feedbackStyle,
+        bool urgent = false,
+        bool playChimeFlag = true,
+        string? kind = null)
+    {
+        string resolvedFeedback = NormalizeFeedbackStyle(feedbackStyle, "voice");
+        if (resolvedFeedback == "off") return;
+        if (!playChimeFlag) return;
+
+        string normalizedStyle = (chimeStyle ?? "").Trim().ToLowerInvariant();
+        string normalizedKind = (kind ?? "").Trim().ToLowerInvariant();
+        bool isRecStart = normalizedStyle == "rec_start" || normalizedKind == "recording_started";
+        bool isRecStop = normalizedStyle == "rec_stop" || normalizedKind == "recording_stopped";
+
+        if (resolvedFeedback == "voice")
+        {
+            if (isRecStart)
+            {
+                SpeakAsync("Recording started");
+                return;
+            }
+            if (isRecStop)
+            {
+                SpeakAsync("Recording ended");
+                return;
+            }
+        }
+
+        PlayLocalChimeAsync(urgent, chimeStyle);
+    }
 
     public static void PlayLocalChimeAsync(bool urgent, string? chimeStyle = null)
     {
