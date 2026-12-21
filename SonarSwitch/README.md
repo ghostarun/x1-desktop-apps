@@ -7,6 +7,10 @@ Lightweight native Windows tray app + global hotkey switcher for **SteelSeries G
 - **No need to open SteelSeries GG manually:** GG launches headless on startup (`-auto=true`), and Sonar already exposes a live localhost HTTP API (`coreProps.json` → `/subApps` → `webServerAddress`). SonarSwitch talks directly to that API even with the GG window closed.
 - **Reliable OS-level global hotkey:** Uses Win32 `RegisterHotKey` (`MOD_NOREPEAT`), completely independent of SteelSeries GG's buggy shortcut sync.
 - **Keeps Sonar routing intact:** Switches Sonar's internal redirection targets (`game`, `chat`, `media`, `aux`) instead of changing Windows' default playback device.
+- **Floating OSD Toast (Zero Focus Steal):** Shows a crisp click-through overlay whenever you switch outputs/mics, swap batteries, or hit a low-battery threshold—placed on your **secondary monitor** when present, or **topmost on your primary monitor** (superseding any window on top) on single-monitor setups.
+- **Arctis Nova Pro Wireless Battery % (Direct HID):** Reads live headset & dock/spare battery % straight from the base station (`VID 0x1038`, `PID 0x12E0`/`0x12E5`, UsagePage `0xFFC0`, shared read/write—zero conflict with SteelSeries GG).
+- **Taskbar Instant Battery % Viewing:** Renders the live battery percentage right onto the tray icon (with a color-coded outer ring for Headphones vs. Speakers, red fill when low, emerald when charging) plus exact headset & dock % in the tooltip and menu.
+- **Auto Low-Battery Alerts:** Hysteresis-guarded OSD alerts at hardware thresholds (`25%`, `13%`, `0%` by default), plus a friendly **Battery Swapped** notification when you swap in a fresh battery.
 - **Mic Guard:** Locks your preferred primary mic (with an optional permanent secondary) and auto-restores it if Sonar's fallback ever switches to a webcam or unwanted mic.
 - **Portable across PCs:** Auto-detects active devices on first run, falls back to device friendly names if Windows regenerates GUIDs, and includes interactive device pickers right inside the tray menu.
 
@@ -45,7 +49,8 @@ Options:
 ## CLI Diagnostics
 
 ```powershell
-SonarSwitch.exe --status        # Prints live Sonar URL, hotkey check, redirections -> %LOCALAPPDATA%\SonarSwitch\last-status.json
+SonarSwitch.exe --status        # Prints live Sonar URL, hotkey check, battery, redirections -> %LOCALAPPDATA%\SonarSwitch\last-status.json
+SonarSwitch.exe --battery       # Reads live Arctis Nova Pro Wireless headset & dock battery -> %LOCALAPPDATA%\SonarSwitch\battery.json
 SonarSwitch.exe --list-devices  # Lists non-VAD render/capture devices -> %LOCALAPPDATA%\SonarSwitch\devices.json
 SonarSwitch.exe --toggle        # Performs one live output toggle
 SonarSwitch.exe --check-hotkey  # Tests whether the configured hotkey is free

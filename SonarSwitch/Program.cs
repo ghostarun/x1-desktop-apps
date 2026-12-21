@@ -9,6 +9,7 @@ internal static class Program
     private const string MutexName = "Local\\SonarSwitch_SingleInstance";
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "SonarSwitch";
+    public const string AppVersion = "1.1.0";
 
     [STAThread]
     private static int Main(string[] args)
@@ -22,7 +23,7 @@ internal static class Program
         if (args.Length > 0)
         {
             string cmd = args[0].ToLowerInvariant();
-            if (cmd is "--status" or "--check" or "--toggle" or "--check-hotkey" or "--list-devices")
+            if (cmd is "--status" or "--check" or "--toggle" or "--check-hotkey" or "--list-devices" or "--battery")
             {
                 return RunCli(cmd, config);
             }
@@ -35,7 +36,7 @@ internal static class Program
             return 0;
         }
 
-        AppConfig.Log($"Starting SonarSwitch v1.0.0 (PID {Environment.ProcessId})");
+        AppConfig.Log($"Starting SonarSwitch v{AppVersion} (PID {Environment.ProcessId})");
         ApplicationConfiguration.Initialize();
         using var ctx = new TrayAppContext(config);
         Application.Run(ctx);
@@ -55,6 +56,26 @@ internal static class Program
             File.WriteAllText(Path.Combine(AppConfig.ConfigDir, "last-cli.txt"), msg + Environment.NewLine);
             Console.WriteLine(msg);
             return ok ? 0 : 1;
+        }
+
+        if (cmd == "--battery")
+        {
+            var bat = BatteryMonitor.ReadAsync().GetAwaiter().GetResult();
+            string batJson = JsonSerializer.Serialize(new
+            {
+                available = bat.Available,
+                headsetOnline = bat.HeadsetOnline,
+                isCharging = bat.IsCharging,
+                headsetPercent = bat.HeadsetPercent,
+                rawHeadsetLevel = bat.RawHeadsetLevel,
+                dockPercent = bat.DockPercent,
+                rawDockLevel = bat.RawDockLevel,
+                statusByte = $"0x{bat.StatusByte:X2}",
+                error = bat.Error
+            }, new JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllText(Path.Combine(AppConfig.ConfigDir, "battery.json"), batJson);
+            Console.WriteLine(batJson);
+            return bat.Available && bat.Error == null ? 0 : 2;
         }
 
         var state = sonar.GetStateAsync().GetAwaiter().GetResult();
@@ -105,8 +126,10 @@ internal static class Program
 
         // --status / --check
         var (hkOk, hkErr) = HotkeyWindow.Probe(config.Hotkey);
+        var batStatus = BatteryMonitor.ReadAsync().GetAwaiter().GetResult();
         var summary = new
         {
+            version = AppVersion,
             connected = state.Connected,
             sonarUrl = state.SonarUrl,
             error = state.Error,
@@ -120,6 +143,18 @@ internal static class Program
             redirections = state.Redirections,
             micGuardEnabled = config.MicGuardEnabled,
             allowManualSecondaryMic = config.AllowManualSecondaryMic,
+            floatingOsdEnabled = config.FloatingOsdEnabled,
+            showBatteryOnTrayIcon = config.ShowBatteryOnTrayIcon,
+            batteryAlertsEnabled = config.BatteryAlertsEnabled,
+            battery = new
+            {
+                available = batStatus.Available,
+                headsetOnline = batStatus.HeadsetOnline,
+                isCharging = batStatus.IsCharging,
+                headsetPercent = batStatus.HeadsetPercent,
+                dockPercent = batStatus.DockPercent,
+                error = batStatus.Error
+            },
             startupEnabled = IsStartupEnabled()
         };
         string json = JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true });
@@ -170,13 +205,13 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly AppConfig _config;
     private readonly SonarClient _sonar = new();
     private readonly HotkeyWindow _hotkey = new();
+    private readonly OsdToastForm _osd = new();
     private readonly NotifyIcon _tray;
     private readonly System.Windows.Forms.Timer _pollTimer;
-    private readonly Icon _iconHeadphones;
-    private readonly Icon _iconSpeakers;
-    private readonly Icon _iconOffline;
+    private readonly System.Windows.Forms.Timer _batteryTimer;
 
     private readonly ToolStripMenuItem _headerItem;
+    private readonly ToolStripMenuItem _batteryItem;
     private readonly ToolStripMenuItem _toggleItem;
     private readonly ToolStripMenuItem _primaryOutItem;
     private readonly ToolStripMenuItem _secondaryOutItem;
@@ -188,21 +223,29 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly ToolStripMenuItem _setSecondaryMicMenu;
     private readonly ToolStripMenuItem _blockedMicsMenu;
     private readonly ToolStripMenuItem _micGuardItem;
+    private readonly ToolStripMenuItem _osdToggleItem;
+    private readonly ToolStripMenuItem _batteryIconToggleItem;
+    private readonly ToolStripMenuItem _batteryAlertsToggleItem;
     private readonly ToolStripMenuItem _notificationsItem;
     private readonly ToolStripMenuItem _startupItem;
     private readonly Dictionary<string, ToolStripMenuItem> _hotkeyItems = new(StringComparer.OrdinalIgnoreCase);
 
     private bool _busy;
+    private bool _batteryBusy;
     private SonarState _lastState = new();
+    private BatterySnapshot _lastBattery = new();
+    private int? _lastAlertedThreshold;
+    private int? _lastSeenHeadsetPercent;
+
+    private Icon? _currentIcon;
+    private (TrayIconKind Kind, int? Pct, bool Charging, bool ShowNum)? _currentIconKey;
 
     public TrayAppContext(AppConfig config)
     {
         _config = config;
-        _iconHeadphones = IconFactory.Create(TrayIconKind.Headphones);
-        _iconSpeakers = IconFactory.Create(TrayIconKind.Speakers);
-        _iconOffline = IconFactory.Create(TrayIconKind.Offline);
 
         _headerItem = new ToolStripMenuItem("Connecting to SteelSeries Sonar...") { Enabled = false };
+        _batteryItem = new ToolStripMenuItem("Battery: Reading Arctis Nova Pro...") { Enabled = false };
         _toggleItem = new ToolStripMenuItem($"⇄ Toggle Output  ({_config.Hotkey})", null, async (_, _) => await ToggleOutputAsync())
         {
             Font = new Font(Control.DefaultFont, FontStyle.Bold)
@@ -253,7 +296,39 @@ internal sealed class TrayAppContext : ApplicationContext
             hkMenu.DropDownItems.Add(item);
         }
 
-        _notificationsItem = new ToolStripMenuItem("Notifications on switch", null, (_, _) =>
+        var batteryMenu = new ToolStripMenuItem("Battery & Alerts");
+        _batteryIconToggleItem = new ToolStripMenuItem("Show Battery % on tray icon", null, (_, _) =>
+        {
+            _config.ShowBatteryOnTrayIcon = !_config.ShowBatteryOnTrayIcon;
+            _config.Save();
+            ApplyUiState(_lastState);
+        });
+        _batteryAlertsToggleItem = new ToolStripMenuItem("Auto low-battery alerts", null, (_, _) =>
+        {
+            _config.BatteryAlertsEnabled = !_config.BatteryAlertsEnabled;
+            _config.Save();
+            UpdateMenuChecks();
+        });
+        batteryMenu.DropDownItems.AddRange(
+        [
+            _batteryIconToggleItem,
+            _batteryAlertsToggleItem,
+            new ToolStripSeparator(),
+            new ToolStripMenuItem("Refresh Battery Now", null, async (_, _) => await RefreshBatteryAsync(allowAlerts: true)),
+            new ToolStripMenuItem("Test Low-Battery Toast", null, (_, _) =>
+                ShowOsd("LOW BATTERY (TEST)", "Arctis Nova Pro Wireless · 13%",
+                    FormatDockText(_lastBattery) is string d ? $"{d} · Swap battery soon!" : "Swap battery soon!",
+                    OsdAccent.BatteryLow, durationMs: 3200, batteryBadge: 13))
+        ]);
+
+        _osdToggleItem = new ToolStripMenuItem("Floating OSD on switch", null, (_, _) =>
+        {
+            _config.FloatingOsdEnabled = !_config.FloatingOsdEnabled;
+            _config.Save();
+            UpdateMenuChecks();
+        });
+
+        _notificationsItem = new ToolStripMenuItem("Windows balloon fallback", null, (_, _) =>
         {
             _config.ShowNotifications = !_config.ShowNotifications;
             _config.Save();
@@ -272,6 +347,7 @@ internal sealed class TrayAppContext : ApplicationContext
         menu.Items.AddRange(
         [
             _headerItem,
+            _batteryItem,
             new ToolStripSeparator(),
             _toggleItem,
             _primaryOutItem,
@@ -279,18 +355,28 @@ internal sealed class TrayAppContext : ApplicationContext
             new ToolStripSeparator(),
             configOutMenu,
             micMenu,
+            batteryMenu,
             hkMenu,
+            _osdToggleItem,
+            new ToolStripMenuItem("Test Floating Notification", null, (_, _) => ShowCurrentStateOsd("STATUS CHECK")),
             _notificationsItem,
             _startupItem,
             new ToolStripSeparator(),
-            new ToolStripMenuItem("Refresh Status", null, async (_, _) => await RefreshStateAsync(enforceMic: true)),
+            new ToolStripMenuItem("Refresh Status", null, async (_, _) =>
+            {
+                await RefreshBatteryAsync(allowAlerts: false);
+                await RefreshStateAsync(enforceMic: true);
+            }),
             new ToolStripMenuItem("Open Config Folder", null, (_, _) => OpenConfigFolder()),
             new ToolStripMenuItem("Exit", null, (_, _) => ExitThread())
         ]);
 
+        _currentIcon = IconFactory.Create(TrayIconKind.Offline);
+        _currentIconKey = (TrayIconKind.Offline, null, false, false);
+
         _tray = new NotifyIcon
         {
-            Icon = _iconOffline,
+            Icon = _currentIcon,
             Text = "SonarSwitch — Connecting...",
             ContextMenuStrip = menu,
             Visible = true
@@ -306,13 +392,15 @@ internal sealed class TrayAppContext : ApplicationContext
         RegisterConfiguredHotkey(showToastOnFail: true);
         UpdateMenuChecks();
 
-        _pollTimer = new System.Windows.Forms.Timer
-        {
-            Interval = _config.PollIntervalSeconds * 1000
-        };
+        _pollTimer = new System.Windows.Forms.Timer { Interval = _config.PollIntervalSeconds * 1000 };
         _pollTimer.Tick += async (_, _) => await RefreshStateAsync(enforceMic: true);
         _pollTimer.Start();
 
+        _batteryTimer = new System.Windows.Forms.Timer { Interval = _config.BatteryPollIntervalSeconds * 1000 };
+        _batteryTimer.Tick += async (_, _) => await RefreshBatteryAsync(allowAlerts: true);
+        _batteryTimer.Start();
+
+        var _initBat = RefreshBatteryAsync(allowAlerts: true);
         var _init = RefreshStateAsync(enforceMic: true);
     }
 
@@ -354,7 +442,7 @@ internal sealed class TrayAppContext : ApplicationContext
                 _config.PrimaryOutput = new OutputTarget { Label = d.FriendlyName, DeviceId = d.Id, MatchName = d.FriendlyName };
                 _config.Save();
                 ApplyUiState(_lastState);
-                Notify("SonarSwitch", $"Primary output → {d.FriendlyName}", ToolTipIcon.Info, 1800);
+                ShowOsd("PRIMARY OUTPUT SET", d.FriendlyName, FormatBatterySummary(_lastBattery), OsdAccent.Headphones);
             })
             {
                 Checked = string.Equals(d.Id, _config.PrimaryOutput.DeviceId, StringComparison.OrdinalIgnoreCase)
@@ -366,7 +454,7 @@ internal sealed class TrayAppContext : ApplicationContext
                 _config.SecondaryOutput = new OutputTarget { Label = d.FriendlyName, DeviceId = d.Id, MatchName = d.FriendlyName };
                 _config.Save();
                 ApplyUiState(_lastState);
-                Notify("SonarSwitch", $"Secondary output → {d.FriendlyName}", ToolTipIcon.Info, 1800);
+                ShowOsd("SECONDARY OUTPUT SET", d.FriendlyName, FormatBatterySummary(_lastBattery), OsdAccent.Speakers);
             })
             {
                 Checked = string.Equals(d.Id, _config.SecondaryOutput.DeviceId, StringComparison.OrdinalIgnoreCase)
@@ -386,7 +474,7 @@ internal sealed class TrayAppContext : ApplicationContext
                 _config.AllowManualSecondaryMic = false;
                 _config.Save();
                 ApplyUiState(_lastState);
-                Notify("SonarSwitch", $"Primary mic → {d.FriendlyName}", ToolTipIcon.Info, 1800);
+                ShowOsd("PRIMARY MIC SET", d.FriendlyName, "", OsdAccent.Mic);
             })
             {
                 Checked = string.Equals(d.Id, _config.PrimaryMic.DeviceId, StringComparison.OrdinalIgnoreCase)
@@ -398,7 +486,7 @@ internal sealed class TrayAppContext : ApplicationContext
                 _config.SecondaryMic = new OutputTarget { Label = d.FriendlyName, DeviceId = d.Id, MatchName = d.FriendlyName };
                 _config.Save();
                 ApplyUiState(_lastState);
-                Notify("SonarSwitch", $"Secondary mic → {d.FriendlyName}", ToolTipIcon.Info, 1800);
+                ShowOsd("SECONDARY MIC SET", d.FriendlyName, "", OsdAccent.Mic);
             })
             {
                 Checked = string.Equals(d.Id, _config.SecondaryMic.DeviceId, StringComparison.OrdinalIgnoreCase)
@@ -447,14 +535,14 @@ internal sealed class TrayAppContext : ApplicationContext
         if (!ok)
         {
             _hotkey.Register(previous);
-            Notify("SonarSwitch Hotkey", err ?? "Hotkey already in use.", ToolTipIcon.Warning);
+            ShowOsd("HOTKEY IN USE", preset, err ?? "Already claimed by another app.", OsdAccent.Warning, durationMs: 2600);
             return;
         }
         _config.Hotkey = preset;
         _config.Save();
         UpdateMenuChecks();
         _toggleItem.Text = preset == "Disabled" ? "⇄ Toggle Output" : $"⇄ Toggle Output  ({preset})";
-        Notify("SonarSwitch Hotkey", preset == "Disabled" ? "Global hotkey disabled." : $"Hotkey set to {preset}.", ToolTipIcon.Info);
+        ShowOsd("HOTKEY UPDATED", preset == "Disabled" ? "Disabled" : preset, "Output toggle shortcut", OsdAccent.Mic, durationMs: 1800);
     }
 
     private async Task ToggleOutputAsync()
@@ -468,7 +556,7 @@ internal sealed class TrayAppContext : ApplicationContext
             {
                 _lastState = state;
                 ApplyUiState(state);
-                Notify("SonarSwitch", "SteelSeries Sonar isn't running yet.", ToolTipIcon.Warning);
+                ShowOsd("SONAR OFFLINE", "SteelSeries Sonar isn't ready", "Waiting for background service...", OsdAccent.Warning, durationMs: 2200);
                 return;
             }
 
@@ -483,11 +571,11 @@ internal sealed class TrayAppContext : ApplicationContext
 
             if (string.IsNullOrWhiteSpace(targetId))
             {
-                Notify("SonarSwitch", "Right-click tray → Configure Outputs to pick both devices.", ToolTipIcon.Warning);
+                ShowOsd("SETUP NEEDED", "Configure outputs in tray menu", "Right-click tray → Configure Outputs", OsdAccent.Warning, durationMs: 2600);
                 return;
             }
 
-            await SwitchOutputCoreAsync(state, target, targetId);
+            await SwitchOutputCoreAsync(state, target, targetId, isPrimaryTarget: !onPrimary);
         }
         finally
         {
@@ -504,16 +592,17 @@ internal sealed class TrayAppContext : ApplicationContext
             var state = await _sonar.GetStateAsync();
             if (!state.Connected)
             {
-                Notify("SonarSwitch", "SteelSeries Sonar isn't running yet.", ToolTipIcon.Warning);
+                ShowOsd("SONAR OFFLINE", "SteelSeries Sonar isn't ready", "Waiting for background service...", OsdAccent.Warning, durationMs: 2200);
                 return;
             }
             string targetId = _config.ResolveDeviceId(target, state, "render");
             if (string.IsNullOrWhiteSpace(targetId))
             {
-                Notify("SonarSwitch", "Right-click tray → Configure Outputs to pick this device.", ToolTipIcon.Warning);
+                ShowOsd("SETUP NEEDED", "Configure outputs in tray menu", "Right-click tray → Configure Outputs", OsdAccent.Warning, durationMs: 2600);
                 return;
             }
-            await SwitchOutputCoreAsync(state, target, targetId);
+            bool isPrimary = string.Equals(targetId, _config.PrimaryOutput.DeviceId, StringComparison.OrdinalIgnoreCase);
+            await SwitchOutputCoreAsync(state, target, targetId, isPrimaryTarget: isPrimary);
         }
         finally
         {
@@ -521,12 +610,12 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
-    private async Task SwitchOutputCoreAsync(SonarState state, OutputTarget target, string targetId)
+    private async Task SwitchOutputCoreAsync(SonarState state, OutputTarget target, string targetId, bool isPrimaryTarget)
     {
         if (!state.IsDeviceActive(targetId))
         {
             AppConfig.Log($"Target inactive: {target.Label} ({targetId})");
-            Notify("SonarSwitch", $"{target.Label} is disconnected or unavailable.", ToolTipIcon.Warning);
+            ShowOsd("DEVICE UNAVAILABLE", target.Label, "Disconnected or powered off", OsdAccent.Warning, durationMs: 2400);
             return;
         }
 
@@ -534,7 +623,7 @@ internal sealed class TrayAppContext : ApplicationContext
         if (!ok)
         {
             AppConfig.Log($"Switch failed -> {target.Label}: {err}");
-            Notify("SonarSwitch", $"Failed to switch to {target.Label}: {err}", ToolTipIcon.Error);
+            ShowOsd("SWITCH FAILED", target.Label, err ?? "Sonar API error", OsdAccent.BatteryLow, durationMs: 2800);
             return;
         }
 
@@ -548,7 +637,19 @@ internal sealed class TrayAppContext : ApplicationContext
             ApplyUiState(after);
         }
 
-        Notify("SonarSwitch", $"Output → {target.Label}", ToolTipIcon.Info, timeoutMs: 1800);
+        string sub = FormatBatterySummary(_lastBattery);
+        if (string.IsNullOrWhiteSpace(sub))
+            sub = $"Hotkey: {_config.Hotkey}";
+
+        ShowOsd(
+            kicker: "OUTPUT SWITCHED",
+            title: target.Label,
+            subtitle: sub,
+            accent: isPrimaryTarget ? OsdAccent.Headphones : OsdAccent.Speakers,
+            durationMs: _config.OsdDurationMs,
+            batteryBadge: _lastBattery.HeadsetPercent,
+            isCharging: _lastBattery.IsCharging
+        );
     }
 
     private async Task SwitchMicAsync(OutputTarget mic, bool manualSecondary)
@@ -560,24 +661,24 @@ internal sealed class TrayAppContext : ApplicationContext
             var state = await _sonar.GetStateAsync();
             if (!state.Connected)
             {
-                Notify("SonarSwitch", "SteelSeries Sonar isn't running yet.", ToolTipIcon.Warning);
+                ShowOsd("SONAR OFFLINE", "SteelSeries Sonar isn't ready", "", OsdAccent.Warning, durationMs: 2200);
                 return;
             }
             string micId = _config.ResolveDeviceId(mic, state, "capture");
             if (string.IsNullOrWhiteSpace(micId))
             {
-                Notify("SonarSwitch", "Right-click tray → Microphone to configure this mic.", ToolTipIcon.Warning);
+                ShowOsd("SETUP NEEDED", "Configure mic in tray menu", "Right-click tray → Microphone", OsdAccent.Warning, durationMs: 2400);
                 return;
             }
             if (!state.IsDeviceActive(micId))
             {
-                Notify("SonarSwitch", $"{mic.Label} is disconnected or unavailable.", ToolTipIcon.Warning);
+                ShowOsd("MIC UNAVAILABLE", mic.Label, "Disconnected or powered off", OsdAccent.Warning, durationMs: 2200);
                 return;
             }
             var (ok, err) = await _sonar.SetChannelDeviceAsync("mic", micId);
             if (!ok)
             {
-                Notify("SonarSwitch", $"Failed to switch mic: {err}", ToolTipIcon.Error);
+                ShowOsd("MIC SWITCH FAILED", mic.Label, err ?? "Sonar API error", OsdAccent.BatteryLow, durationMs: 2400);
                 return;
             }
             _config.AllowManualSecondaryMic = manualSecondary;
@@ -586,7 +687,7 @@ internal sealed class TrayAppContext : ApplicationContext
             var after = await _sonar.GetStateAsync();
             _lastState = after;
             ApplyUiState(after);
-            Notify("SonarSwitch", $"Mic → {mic.Label}", ToolTipIcon.Info, timeoutMs: 1800);
+            ShowOsd("MIC SWITCHED", mic.Label, manualSecondary ? "Secondary (manual override)" : "Primary (guarded)", OsdAccent.Mic, durationMs: _config.OsdDurationMs);
         }
         finally
         {
@@ -617,6 +718,80 @@ internal sealed class TrayAppContext : ApplicationContext
         finally
         {
             _busy = false;
+        }
+    }
+
+    private async Task RefreshBatteryAsync(bool allowAlerts)
+    {
+        if (_batteryBusy) return;
+        _batteryBusy = true;
+        try
+        {
+            var snap = await BatteryMonitor.ReadAsync();
+            _lastBattery = snap;
+
+            if (snap.Available && snap.HeadsetOnline && snap.HeadsetPercent.HasValue)
+            {
+                int pct = snap.HeadsetPercent.Value;
+                if (allowAlerts && _config.BatteryAlertsEnabled)
+                {
+                    EvaluateBatteryAlerts(snap, pct);
+                }
+                _lastSeenHeadsetPercent = pct;
+            }
+
+            ApplyUiState(_lastState);
+        }
+        finally
+        {
+            _batteryBusy = false;
+        }
+    }
+
+    private void EvaluateBatteryAlerts(BatterySnapshot snap, int pct)
+    {
+        if (snap.IsCharging)
+        {
+            // Don't nag while charging; reset alert threshold once battery climbs safely.
+            if (pct > _config.LowBatteryThresholds.Max())
+                _lastAlertedThreshold = null;
+            return;
+        }
+
+        // Detect battery hot-swap / recharge jump
+        if (_lastSeenHeadsetPercent.HasValue && _lastSeenHeadsetPercent.Value <= 25 && pct >= 63)
+        {
+            _lastAlertedThreshold = null;
+            AppConfig.Log($"Battery swapped/recovered: {_lastSeenHeadsetPercent}% -> {pct}%");
+            ShowOsd("BATTERY SWAPPED", $"Arctis Nova Pro · {pct}%",
+                FormatDockText(snap) ?? "Ready to go!", OsdAccent.BatteryGood,
+                durationMs: 2600, batteryBadge: pct, isCharging: snap.IsCharging, forceOsd: true);
+            return;
+        }
+
+        var sortedAsc = _config.LowBatteryThresholds.OrderBy(t => t).ToList();
+        int highestThreshold = sortedAsc[^1];
+
+        if (pct > highestThreshold)
+        {
+            _lastAlertedThreshold = null;
+            return;
+        }
+
+        int? matched = sortedAsc.Cast<int?>().FirstOrDefault(t => pct <= t!.Value);
+        if (!matched.HasValue)
+            return;
+
+        if (!_lastAlertedThreshold.HasValue || matched.Value < _lastAlertedThreshold.Value)
+        {
+            _lastAlertedThreshold = matched.Value;
+            AppConfig.Log($"Low battery alert triggered: {pct}% (threshold <= {matched.Value}%)");
+            string kicker = pct <= 13 ? "CRITICAL BATTERY" : "LOW BATTERY";
+            string sub = FormatDockText(snap) is string d
+                ? $"{d} · Swap battery soon!"
+                : "Swap or charge Arctis Nova Pro soon!";
+            ShowOsd(kicker, $"Arctis Nova Pro · {pct}%", sub, OsdAccent.BatteryLow,
+                durationMs: 4000, batteryBadge: pct, isCharging: snap.IsCharging, forceOsd: true);
         }
     }
 
@@ -679,7 +854,7 @@ internal sealed class TrayAppContext : ApplicationContext
                 _config.AllowManualSecondaryMic = false;
                 _config.Save();
             }
-            Notify("SonarSwitch Mic Guard", $"Restored mic from {currentName} → {rescue.Label}", ToolTipIcon.Info, timeoutMs: 2500);
+            ShowOsd("MIC GUARD RESTORED", rescue.Label, $"Blocked switch from {currentName}", OsdAccent.Mic, durationMs: 2600);
             return true;
         }
 
@@ -694,59 +869,116 @@ internal sealed class TrayAppContext : ApplicationContext
         _primaryMicItem.Text = $"{DisplayLabel(_config.PrimaryMic, "Primary Mic (unset)")} (Primary)";
         _secondaryMicItem.Text = $"{DisplayLabel(_config.SecondaryMic, "Secondary Mic (unset)")} (Secondary)";
         _secondaryMicItem.Enabled = _config.SecondaryMic.HasBinding;
+        _batteryItem.Text = FormatBatteryMenuText(_lastBattery);
+
+        TrayIconKind kind = TrayIconKind.Offline;
+        string outputShort = "Offline";
 
         if (!state.Connected)
         {
-            _tray.Icon = _iconOffline;
-            _tray.Text = TruncateTooltip("SonarSwitch — Waiting for Sonar...");
             _headerItem.Text = "Waiting for SteelSeries Sonar...";
             _primaryOutItem.Checked = false;
             _secondaryOutItem.Checked = false;
             _primaryMicItem.Checked = false;
             _secondaryMicItem.Checked = false;
-            return;
-        }
-
-        string gameDev = state.GetChannelDevice("game");
-        string micDev = state.GetChannelDevice("mic");
-
-        bool onPrimary = !string.IsNullOrWhiteSpace(_config.PrimaryOutput.DeviceId) &&
-                         string.Equals(gameDev, _config.PrimaryOutput.DeviceId, StringComparison.OrdinalIgnoreCase);
-        bool onSecondary = !string.IsNullOrWhiteSpace(_config.SecondaryOutput.DeviceId) &&
-                           string.Equals(gameDev, _config.SecondaryOutput.DeviceId, StringComparison.OrdinalIgnoreCase);
-
-        if (onPrimary)
-        {
-            _tray.Icon = _iconHeadphones;
-            _tray.Text = TruncateTooltip($"SonarSwitch — {_config.PrimaryOutput.Label} ({_config.Hotkey})");
-            _headerItem.Text = $"Output: {_config.PrimaryOutput.Label}";
-        }
-        else if (onSecondary)
-        {
-            _tray.Icon = _iconSpeakers;
-            _tray.Text = TruncateTooltip($"SonarSwitch — {_config.SecondaryOutput.Label} ({_config.Hotkey})");
-            _headerItem.Text = $"Output: {_config.SecondaryOutput.Label}";
         }
         else
         {
-            _tray.Icon = _iconOffline;
-            string name = state.GetDeviceName(gameDev);
-            _tray.Text = TruncateTooltip($"SonarSwitch — {name}");
-            _headerItem.Text = $"Output: {name}";
+            string gameDev = state.GetChannelDevice("game");
+            string micDev = state.GetChannelDevice("mic");
+
+            bool onPrimary = !string.IsNullOrWhiteSpace(_config.PrimaryOutput.DeviceId) &&
+                             string.Equals(gameDev, _config.PrimaryOutput.DeviceId, StringComparison.OrdinalIgnoreCase);
+            bool onSecondary = !string.IsNullOrWhiteSpace(_config.SecondaryOutput.DeviceId) &&
+                               string.Equals(gameDev, _config.SecondaryOutput.DeviceId, StringComparison.OrdinalIgnoreCase);
+
+            if (onPrimary)
+            {
+                kind = TrayIconKind.Headphones;
+                outputShort = "Headphones";
+                _headerItem.Text = $"Output: {_config.PrimaryOutput.Label}";
+            }
+            else if (onSecondary)
+            {
+                kind = TrayIconKind.Speakers;
+                outputShort = _config.SecondaryOutput.Label.Length <= 18
+                    ? _config.SecondaryOutput.Label
+                    : "Speakers";
+                _headerItem.Text = $"Output: {_config.SecondaryOutput.Label}";
+            }
+            else
+            {
+                kind = TrayIconKind.Offline;
+                string name = state.GetDeviceName(gameDev);
+                outputShort = name;
+                _headerItem.Text = $"Output: {name}";
+            }
+
+            _primaryOutItem.Checked = onPrimary;
+            _secondaryOutItem.Checked = onSecondary;
+            _primaryMicItem.Checked = !string.IsNullOrWhiteSpace(_config.PrimaryMic.DeviceId) &&
+                                      string.Equals(micDev, _config.PrimaryMic.DeviceId, StringComparison.OrdinalIgnoreCase);
+            _secondaryMicItem.Checked = !string.IsNullOrWhiteSpace(_config.SecondaryMic.DeviceId) &&
+                                        string.Equals(micDev, _config.SecondaryMic.DeviceId, StringComparison.OrdinalIgnoreCase);
         }
 
-        _primaryOutItem.Checked = onPrimary;
-        _secondaryOutItem.Checked = onSecondary;
-        _primaryMicItem.Checked = !string.IsNullOrWhiteSpace(_config.PrimaryMic.DeviceId) &&
-                                  string.Equals(micDev, _config.PrimaryMic.DeviceId, StringComparison.OrdinalIgnoreCase);
-        _secondaryMicItem.Checked = !string.IsNullOrWhiteSpace(_config.SecondaryMic.DeviceId) &&
-                                    string.Equals(micDev, _config.SecondaryMic.DeviceId, StringComparison.OrdinalIgnoreCase);
+        int? pct = _lastBattery.HeadsetOnline ? _lastBattery.HeadsetPercent : null;
+        bool showNum = _config.ShowBatteryOnTrayIcon && pct.HasValue;
+        var key = (kind, pct, _lastBattery.IsCharging, showNum);
+
+        if (_currentIconKey != key)
+        {
+            var nextIcon = IconFactory.Create(kind, pct, _lastBattery.IsCharging, showNum);
+            var prev = _currentIcon;
+            _currentIcon = nextIcon;
+            _currentIconKey = key;
+            _tray.Icon = nextIcon;
+            prev?.Dispose();
+        }
+
+        string batTag = pct.HasValue
+            ? (_lastBattery.IsCharging ? $" · {pct}%+" : $" · {pct}%")
+            : (_lastBattery.Available && !_lastBattery.HeadsetOnline ? " · HS Off" : "");
+        _tray.Text = TruncateTooltip($"SonarSwitch · {outputShort}{batTag} ({_config.Hotkey})");
         UpdateMenuChecks();
+    }
+
+    private void ShowCurrentStateOsd(string kicker)
+    {
+        bool onPrimary = _lastState.Connected &&
+                         string.Equals(_lastState.GetChannelDevice("game"), _config.PrimaryOutput.DeviceId, StringComparison.OrdinalIgnoreCase);
+        string title = _lastState.Connected
+            ? (onPrimary ? _config.PrimaryOutput.Label : _config.SecondaryOutput.Label)
+            : "Waiting for SteelSeries Sonar";
+        var accent = !_lastState.Connected ? OsdAccent.Warning : (onPrimary ? OsdAccent.Headphones : OsdAccent.Speakers);
+        ShowOsd(kicker, title, FormatBatterySummary(_lastBattery), accent,
+            durationMs: _config.OsdDurationMs, batteryBadge: _lastBattery.HeadsetPercent, isCharging: _lastBattery.IsCharging, forceOsd: true);
+    }
+
+    private void ShowOsd(string kicker, string title, string subtitle, OsdAccent accent,
+        int durationMs = 2000, int? batteryBadge = null, bool isCharging = false, bool forceOsd = false)
+    {
+        if (forceOsd || _config.FloatingOsdEnabled)
+        {
+            _osd.ShowToast(kicker, title, subtitle, accent,
+                preferSecondaryMonitor: _config.OsdPreferSecondaryMonitor,
+                durationMs: durationMs,
+                batteryBadge: batteryBadge,
+                isCharging: isCharging);
+        }
+        else if (_config.ShowNotifications)
+        {
+            string body = string.IsNullOrWhiteSpace(subtitle) ? title : $"{title} — {subtitle}";
+            _tray.ShowBalloonTip(durationMs, kicker, body, accent == OsdAccent.BatteryLow ? ToolTipIcon.Warning : ToolTipIcon.Info);
+        }
     }
 
     private void UpdateMenuChecks()
     {
         _micGuardItem.Checked = _config.MicGuardEnabled;
+        _osdToggleItem.Checked = _config.FloatingOsdEnabled;
+        _batteryIconToggleItem.Checked = _config.ShowBatteryOnTrayIcon;
+        _batteryAlertsToggleItem.Checked = _config.BatteryAlertsEnabled;
         _notificationsItem.Checked = _config.ShowNotifications;
         _startupItem.Checked = Program.IsStartupEnabled();
         foreach (var (preset, item) in _hotkeyItems)
@@ -754,6 +986,37 @@ internal sealed class TrayAppContext : ApplicationContext
             item.Checked = string.Equals(preset, _config.Hotkey, StringComparison.OrdinalIgnoreCase);
         }
     }
+
+    private static string FormatBatteryMenuText(BatterySnapshot snap)
+    {
+        if (!snap.Available)
+            return "Battery: Nova Pro DAC not detected";
+        if (!snap.HeadsetOnline)
+        {
+            string dock = snap.DockPercent.HasValue ? $" · Dock {snap.DockPercent}%" : "";
+            return $"Battery: Headset off{dock}";
+        }
+        string hs = snap.HeadsetPercent.HasValue
+            ? $"Headset {snap.HeadsetPercent}%{(snap.IsCharging ? " (charging)" : "")}"
+            : "Headset connected";
+        string dockStr = snap.DockPercent.HasValue ? $" · Dock {snap.DockPercent}%" : "";
+        return $"Battery: {hs}{dockStr}";
+    }
+
+    private static string FormatBatterySummary(BatterySnapshot snap)
+    {
+        if (!snap.Available) return string.Empty;
+        if (!snap.HeadsetOnline)
+            return snap.DockPercent.HasValue ? $"Headset off · Dock {snap.DockPercent}%" : "Headset off";
+        string hs = snap.HeadsetPercent.HasValue
+            ? $"Battery {snap.HeadsetPercent}%{(snap.IsCharging ? " (charging)" : "")}"
+            : "Headset online";
+        string dock = snap.DockPercent.HasValue ? $" · Dock {snap.DockPercent}%" : "";
+        return hs + dock;
+    }
+
+    private static string? FormatDockText(BatterySnapshot snap) =>
+        snap.DockPercent.HasValue ? $"Dock battery: {snap.DockPercent}%" : null;
 
     private static string DisplayLabel(OutputTarget t, string fallback) =>
         string.IsNullOrWhiteSpace(t.Label) ? fallback : t.Label;
@@ -781,12 +1044,13 @@ internal sealed class TrayAppContext : ApplicationContext
     {
         _pollTimer.Stop();
         _pollTimer.Dispose();
+        _batteryTimer.Stop();
+        _batteryTimer.Dispose();
         _hotkey.Dispose();
+        _osd.Dispose();
         _tray.Visible = false;
         _tray.Dispose();
-        _iconHeadphones.Dispose();
-        _iconSpeakers.Dispose();
-        _iconOffline.Dispose();
+        _currentIcon?.Dispose();
         _sonar.Dispose();
         base.ExitThreadCore();
     }

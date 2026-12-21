@@ -22,7 +22,7 @@ desktop-apps/
 | **`ZeroFrameDesktop`** | [ZeroFrame](https://github.com/ghostarun/zeroframe) | System tray host, opaque 2nd-monitor status widget, shared `RTSSSharedMemoryV2` reader, buffered `PerfLogger`, crash-journaled opt-in `GameBoostService`, and `CALLBACK_EVENT` `MicHypeMonitor`. |
 | **`LogPoseDesktop`** | Log Pose / Ikuzo | Single-instance WebView2 desktop host with Win32 `JobObject` cleanup (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and gaming-aware break nudges. |
 | **`X1AppHost`** | Any local web app | Config-driven (`app-config.json`) single-instance WebView2 host: probes existing local port before spawning silently (`CreateNoWindow`), dark title bar, custom `.ico`, `--check` headless verification, `Ctrl+Shift+O` open-in-browser. |
-| **`SonarSwitch`** | SteelSeries GG / Sonar | Portable headless tray app + Win32 global hotkey (`Alt+F12` default + 2-key/1-key presets) that switches Sonar output redirections (`game`/`chat`/`media`/`aux`) without touching Windows defaults, with auto-discovery, live device pickers, and Mic Guard. See [SonarSwitch/README.md](./SonarSwitch/README.md). |
+| **`SonarSwitch`** | SteelSeries GG / Sonar | Portable headless tray app + Win32 global hotkey (`Alt+F12` default + 2-key/1-key presets), floating click-through OSD toast (2nd monitor or topmost primary), direct-HID **Arctis Nova Pro Wireless** battery % on taskbar icon, auto low-battery alerts, live device pickers, and Mic Guard. See [SonarSwitch/README.md](./SonarSwitch/README.md). |
 
 ## Prerequisites
 - Windows 10 / 11 (`x64`)

@@ -12,6 +12,19 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [SonarSwitch 1.1.0] — 2026-12-21
+
+**Git tag:** `sonarswitch-v1.1.0`
+
+### Added
+- **Floating Switch OSD (`OsdToastForm.cs`):** Borderless, dark-OLED, click-through, non-activating (`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST`) floating notification that appears on the **secondary monitor** when present, or **topmost on the primary monitor** superseding any window on top when single-monitor.
+- **Direct-HID Arctis Nova Pro Wireless Battery Reader (`BatteryMonitor.cs`):** Shared-access Win32 HID reader (`VID 0x1038`, `PID 0x12E0`/`0x12E5`, UsagePage `0xFFC0`, report `0x06 0xB0`) reading live headset %, charging flag, and dock/spare battery % without conflicting with SteelSeries GG.
+- **Instant Taskbar Battery % Icon (`IconFactory.cs`):** Renders bold live battery percentage directly on the tray icon with an outer mode ring (cyan = Headphones, amber = Speakers), bottom fill bar, red/orange low-battery fill, and emerald charging state, plus tooltip and menu readout.
+- **Auto Low-Battery Alerts & Hot-Swap Detection (`Program.cs`, `AppConfig.cs`):** Configurable hysteresis alerts (`[25, 13, 0]`%), automatic reset when charged/swapped, **`Battery & Alerts`** tray submenu, **`Test Floating Notification`** / **`Test Low-Battery Toast`**, and `--battery` CLI flag.
+- **Hardening:** Removed last device-specific tooltip label so every machine uses its configured `SecondaryOutput.Label`.
+
+---
+
 ## [SonarSwitch 1.0.0] — 2026-12-21
 
 **Git tag:** `sonarswitch-v1.0.0`

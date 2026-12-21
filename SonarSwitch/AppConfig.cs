@@ -25,6 +25,13 @@ internal sealed class AppConfig
     public bool MicGuardEnabled { get; set; } = true;
     public bool AllowManualSecondaryMic { get; set; } = false;
     public bool ShowNotifications { get; set; } = true;
+    public bool FloatingOsdEnabled { get; set; } = true;
+    public bool OsdPreferSecondaryMonitor { get; set; } = true;
+    public int OsdDurationMs { get; set; } = 2000;
+    public bool ShowBatteryOnTrayIcon { get; set; } = true;
+    public bool BatteryAlertsEnabled { get; set; } = true;
+    public int BatteryPollIntervalSeconds { get; set; } = 30;
+    public List<int> LowBatteryThresholds { get; set; } = [25, 13, 0];
     public int PollIntervalSeconds { get; set; } = 5;
 
     public static string ConfigDir =>
@@ -195,6 +202,12 @@ internal sealed class AppConfig
         BlockedMicNames ??= [];
         if (PollIntervalSeconds < 2) PollIntervalSeconds = 2;
         if (PollIntervalSeconds > 60) PollIntervalSeconds = 60;
+        if (BatteryPollIntervalSeconds < 10) BatteryPollIntervalSeconds = 10;
+        if (BatteryPollIntervalSeconds > 300) BatteryPollIntervalSeconds = 300;
+        if (OsdDurationMs < 800) OsdDurationMs = 800;
+        if (OsdDurationMs > 8000) OsdDurationMs = 8000;
+        if (LowBatteryThresholds == null || LowBatteryThresholds.Count == 0)
+            LowBatteryThresholds = [25, 13, 0];
         if (string.IsNullOrWhiteSpace(Hotkey)) Hotkey = "Alt+F12";
     }
 
