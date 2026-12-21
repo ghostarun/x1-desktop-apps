@@ -972,6 +972,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         if (hotkeyId == HotkeyMessageWindow.IdF8) _ = TriggerSaveReplayAsync();
         else if (hotkeyId == HotkeyMessageWindow.IdF9) _ = TriggerToggleRecordAsync();
         else if (hotkeyId == HotkeyMessageWindow.IdF10) _ = TriggerBookmarkAsync();
+        else if (hotkeyId == HotkeyMessageWindow.IdCycleMode) _ = TriggerCycleCaptureModeAsync();
     }
 
     private void PlayWarningChimeIfEnabled()
@@ -984,6 +985,8 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
 
     private string? _lastManualRecCueStyle;
     private long _lastManualRecCueTickMs = -100000;
+    private long _lastModeCycleTickMs = -100000;
+    private int _modeCycleInFlight;
 
     private async Task TriggerSaveReplayAsync()
     {
@@ -1096,6 +1099,132 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             PlayWarningChimeIfEnabled();
             _pendingArmBalloonActive = false;
             ShowBalloon("ZeroFrame", $"Could not reach capture controller: {ex.Message}", ToolTipIcon.Warning);
+        }
+    }
+
+    private async Task TriggerCycleCaptureModeAsync()
+    {
+        if (Interlocked.CompareExchange(ref _modeCycleInFlight, 1, 0) != 0) return;
+        try
+        {
+            string? currentMode = null;
+            var snap = _telemetry.LatestSnapshot;
+            bool recentlyCycled = (Environment.TickCount64 - Interlocked.Read(ref _lastModeCycleTickMs)) < 6000;
+            if (!recentlyCycled && snap.ControllerOnline && !string.IsNullOrWhiteSpace(snap.Mode))
+            {
+                currentMode = snap.Mode;
+            }
+            else
+            {
+                try
+                {
+                    string statusJson = await _http.GetStringAsync($"{BaseUrl}/api/widget-status");
+                    using var statusDoc = JsonDocument.Parse(statusJson);
+                    if (statusDoc.RootElement.TryGetProperty("backend", out var b)
+                        && b.ValueKind == JsonValueKind.Object
+                        && b.TryGetProperty("mode", out var m)
+                        && m.ValueKind == JsonValueKind.String)
+                    {
+                        currentMode = m.GetString();
+                    }
+                }
+                catch
+                {
+                    if (!string.IsNullOrWhiteSpace(snap.Mode))
+                    {
+                        currentMode = snap.Mode;
+                    }
+                }
+            }
+
+            string normalized = (currentMode ?? "").Trim().ToLowerInvariant();
+            string nextMode = normalized switch
+            {
+                "competitive_replay" => "full_match",
+                "full_match" => "session_continuous",
+                "session_continuous" => "competitive_replay",
+                _ => "competitive_replay",
+            };
+
+            string payload = JsonSerializer.Serialize(new { mode = nextMode });
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var resp = await _http.PostAsync($"{BaseUrl}/api/capture/mode", content);
+            string body = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode)
+            {
+                string errMsg = "Could not switch capture mode.";
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(body))
+                    {
+                        using var doc = JsonDocument.Parse(body);
+                        if (doc.RootElement.TryGetProperty("error", out var errProp)
+                            && errProp.ValueKind == JsonValueKind.String
+                            && !string.IsNullOrWhiteSpace(errProp.GetString()))
+                        {
+                            errMsg = errProp.GetString()!;
+                        }
+                    }
+                }
+                catch
+                {
+                    // keep fallback message
+                }
+                PlayWarningChimeIfEnabled();
+                ShowBalloon("ZeroFrame", errMsg, ToolTipIcon.Warning);
+                return;
+            }
+
+            string confirmedMode = nextMode;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(body))
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    if (doc.RootElement.TryGetProperty("mode", out var mProp)
+                        && mProp.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(mProp.GetString()))
+                    {
+                        confirmedMode = mProp.GetString()!.Trim().ToLowerInvariant();
+                    }
+                    else if (doc.RootElement.TryGetProperty("backend", out var bProp)
+                        && bProp.ValueKind == JsonValueKind.Object
+                        && bProp.TryGetProperty("mode", out var bmProp)
+                        && bmProp.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(bmProp.GetString()))
+                    {
+                        confirmedMode = bmProp.GetString()!.Trim().ToLowerInvariant();
+                    }
+                }
+            }
+            catch
+            {
+                // keep nextMode
+            }
+
+            Interlocked.Exchange(ref _lastModeCycleTickMs, Environment.TickCount64);
+            _telemetry.ForceRefreshSlowPoll();
+
+            var (balloonText, speechText) = confirmedMode switch
+            {
+                "full_match" => ("Mode: Full Match (Auto)", "Full match mode"),
+                "session_continuous" => ("Mode: Continuous", "Continuous mode"),
+                _ => ("Mode: F8 Clip", "Clip mode"),
+            };
+            ShowBalloon("ZeroFrame", balloonText);
+            if (_telemetry.CaptureFeedbackStyle == "voice")
+            {
+                QueueAlertDesktopActions.SpeakAsync(speechText);
+            }
+        }
+        catch (Exception ex)
+        {
+            PlayWarningChimeIfEnabled();
+            ShowBalloon("ZeroFrame", $"Could not reach capture controller: {ex.Message}", ToolTipIcon.Warning);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _modeCycleInFlight, 0);
         }
     }
 
@@ -2723,10 +2852,12 @@ internal sealed class MicHypeMonitor : IDisposable
 
 internal sealed class HotkeyMessageWindow : NativeWindow, IDisposable
 {
+    public const int IdCycleMode = 0x1004;
     public const int IdF8 = 0x1008;
     public const int IdF9 = 0x1009;
     public const int IdF10 = 0x1010;
     private const int WmHotkey = 0x0312;
+    private const uint ModShift = 0x0004;
     private const uint ModNoRepeat = 0x4000;
     private const uint VkF8 = 0x77;
     private const uint VkF9 = 0x78;
@@ -2739,9 +2870,15 @@ internal sealed class HotkeyMessageWindow : NativeWindow, IDisposable
     {
         _callback = callback;
         CreateHandle(new CreateParams());
-        foreach (var (id, vk, label) in new[] { (IdF8, VkF8, "F8"), (IdF9, VkF9, "F9"), (IdF10, VkF10, "F10") })
+        foreach (var (id, mods, vk, label) in new[]
         {
-            if (!NativeMethods.RegisterHotKey(Handle, id, ModNoRepeat, vk))
+            (IdF8, ModNoRepeat, VkF8, "F8"),
+            (IdF9, ModNoRepeat, VkF9, "F9"),
+            (IdF10, ModNoRepeat, VkF10, "F10"),
+            (IdCycleMode, ModShift | ModNoRepeat, VkF9, "Shift+F9"),
+        })
+        {
+            if (!NativeMethods.RegisterHotKey(Handle, id, mods, vk))
             {
                 FailedHotkeys.Add(label);
                 onConflictLog?.Invoke($"Global hotkey {label} could not be registered (already claimed by another app such as OBS/NVIDIA/Discord).");
@@ -2765,6 +2902,7 @@ internal sealed class HotkeyMessageWindow : NativeWindow, IDisposable
             NativeMethods.UnregisterHotKey(Handle, IdF8);
             NativeMethods.UnregisterHotKey(Handle, IdF9);
             NativeMethods.UnregisterHotKey(Handle, IdF10);
+            NativeMethods.UnregisterHotKey(Handle, IdCycleMode);
             DestroyHandle();
         }
     }
