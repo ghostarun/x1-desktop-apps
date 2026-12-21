@@ -12,6 +12,19 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [SonarSwitch 1.0.0] — 2026-12-21
+
+**Git tag:** `sonarswitch-v1.0.0`
+
+### Added
+- **`SonarSwitch/` (`.NET 11.0-windows`, zero extra NuGet deps):** Lightweight system-tray switcher and OS-level Win32 global hotkey (`Alt+F12` default + 2-key/1-key spare presets) for SteelSeries GG / Sonar.
+- **Dynamic Sonar API Discovery:** Resolves `coreProps.json` → `/subApps` → `webServerAddress` automatically on startup and after port changes; switches `game`/`chat`/`media`/`aux` redirections via `PUT /classicRedirections/{channel}/deviceId/{id}` without touching Windows default audio roles or opening the heavy GG Electron UI.
+- **Mic Guard & Portable Secondary-PC Setup:** Auto-seeds active devices on first run (zero hardcoded machine GUIDs in source), supports `MatchName` fallback, exposes live tray pickers for Primary/Secondary outputs, Primary/Secondary mics, and Blocked Mics, and includes `SonarSwitch/install.ps1` + `SonarSwitch/README.md` for one-command installation on secondary PCs.
+- **CLI Diagnostics:** `--status`, `--list-devices`, `--toggle`, and `--check-hotkey`.
+- **Hardening:** Single-instance mutex, global exception logging to `%LOCALAPPDATA%\SonarSwitch\sonarswitch.log`, and detached startup via `Win32_Process.Create` in `install.ps1`.
+
+---
+
 ## [ZeroFrameDesktop 7.6.0] — 2026-12-16 *(Release Candidate Branch `release/7.6.0` — Promotion Gate Hardening)*
 
 **Matching controller/studio release:** `zeroframe` `release/7.6.0` (`v7.6.0`)

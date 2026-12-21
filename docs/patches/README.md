@@ -6,6 +6,7 @@ This directory indexes releases for `desktop-apps` (`ZeroFrameDesktop` and `LogP
 
 | App & Version | Date | Scope | Git Tag | Detailed Patch Log |
 | :--- | :---: | :--- | :--- | :--- |
+| **SonarSwitch v1.0.0** | 2026-12-21 | SteelSeries Sonar Tray Switcher, Global Hotkey, Mic Guard, Live Device Pickers & Portable `install.ps1` | `sonarswitch-v1.0.0` | [`SonarSwitch/README.md`](../../SonarSwitch/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |
 | **ZeroFrameDesktop v6.7.0** | 2026-12-14 | Synthesized Local Audio Chime, Opt-In Read-Only Auto-Focus Game Window & Widget Live Inactivity Kickout Countdown | `zeroframe-v6.7.0` | [`zeroframe/docs/patches/v6.7.0-read-only-match-found-and-queue-alerts.md`](../../../zeroframe/docs/patches/v6.7.0-read-only-match-found-and-queue-alerts.md) |
 | **ZeroFrameDesktop v6.6.0** | 2026-12-14 | Self-Contained `.NET 11` Friends Beta Packaging, Relative Bundled Runtime, Inno Setup Installer, Opt-In GameBoost Default OFF & Tray Diagnostics ZIP | `zeroframe-v6.6.0` | [`zeroframe/docs/patches/v6.6.0-friends-beta-packaging-preflight-diagnostics.md`](../../../zeroframe/docs/patches/v6.6.0-friends-beta-packaging-preflight-diagnostics.md) |
 | **ZeroFrameDesktop v6.5.6** | 2026-12-14 | Widget Recording Status & Clips Count in All 3 Modes + Native 32-Bit DIB Taskbar Icon | `zeroframe-v6.5.6` | [`zeroframe/docs/patches/v6.5.6-widget-all-modes-and-taskbar-icon.md`](../../../zeroframe/docs/patches/v6.5.6-widget-all-modes-and-taskbar-icon.md) |
