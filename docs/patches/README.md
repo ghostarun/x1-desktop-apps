@@ -6,6 +6,7 @@ This directory indexes releases for `desktop-apps` (`ZeroFrameDesktop` and `LogP
 
 | App & Version | Date | Scope | Git Tag | Detailed Patch Log |
 | :--- | :---: | :--- | :--- | :--- |
+| **SonarSwitch v1.1.1** | 2026-12-21 | Razor-Sharp Native 16×16 Pixel-Grid Tray Battery % Icon with Headphone Arc / Soundbar Cue | `sonarswitch-v1.1.1` | [`SonarSwitch/README.md`](../../SonarSwitch/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |
 | **SonarSwitch v1.1.0** | 2026-12-21 | Floating OSD Toast (2nd Monitor / Topmost Primary), Direct-HID Arctis Nova Pro Battery %, Tray Icon Badge & Low-Battery Alerts | `sonarswitch-v1.1.0` | [`SonarSwitch/README.md`](../../SonarSwitch/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |
 | **SonarSwitch v1.0.0** | 2026-12-21 | SteelSeries Sonar Tray Switcher, Global Hotkey, Mic Guard, Live Device Pickers & Portable `install.ps1` | `sonarswitch-v1.0.0` | [`SonarSwitch/README.md`](../../SonarSwitch/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |
 | **ZeroFrameDesktop v6.7.0** | 2026-12-14 | Synthesized Local Audio Chime, Opt-In Read-Only Auto-Focus Game Window & Widget Live Inactivity Kickout Countdown | `zeroframe-v6.7.0` | [`zeroframe/docs/patches/v6.7.0-read-only-match-found-and-queue-alerts.md`](../../../zeroframe/docs/patches/v6.7.0-read-only-match-found-and-queue-alerts.md) |

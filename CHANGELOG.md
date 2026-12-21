@@ -12,6 +12,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [SonarSwitch 1.1.1] — 2026-12-21
+
+**Git tag:** `sonarswitch-v1.1.1`
+
+### Fixed
+- **Razor-Sharp 1080p Tray Battery Icon (`IconFactory.cs`):** Replaced the blurred downscaled 32×32 rounded-box icon with a **native `16×16` (`SM_CXSMICON`) hand-tuned pixel-grid digit renderer** on a transparent background (matching FanControl's sharpness!), with a slim **top headphone headband arc** for Headphones (cyan) or **bottom soundbar bar** for Speakers (amber), red/orange low-battery coloring, and emerald charging state. Nearest-neighbor scales cleanly at higher DPIs.
+
+---
+
 ## [SonarSwitch 1.1.0] — 2026-12-21
 
 **Git tag:** `sonarswitch-v1.1.0`

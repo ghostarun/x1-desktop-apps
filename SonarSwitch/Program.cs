@@ -9,7 +9,7 @@ internal static class Program
     private const string MutexName = "Local\\SonarSwitch_SingleInstance";
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "SonarSwitch";
-    public const string AppVersion = "1.1.0";
+    public const string AppVersion = "1.1.1";
 
     [STAThread]
     private static int Main(string[] args)
