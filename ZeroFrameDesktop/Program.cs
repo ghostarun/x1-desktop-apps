@@ -179,6 +179,8 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     private readonly ToolStripMenuItem _widgetItem;
     private bool _pendingArmBalloonActive;
     private DateTime _pendingArmBalloonShownUtc = DateTime.MinValue;
+    private bool _pendingRehookBalloonActive;
+    private DateTime _pendingRehookBalloonShownUtc = DateTime.MinValue;
     private readonly HotkeyMessageWindow? _hotkeyWindow;
     private readonly MicHypeMonitor _micMonitor;
     private readonly SharedRtssReader _rtssReader;
@@ -414,11 +416,17 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         };
         _trayIcon.BalloonTipClicked += (_, _) =>
         {
+            if (_pendingRehookBalloonActive && (DateTime.UtcNow - _pendingRehookBalloonShownUtc).TotalMinutes < 5)
+            {
+                _pendingRehookBalloonActive = false;
+                _ = TriggerRehookCaptureAsync();
+                return;
+            }
             if (_pendingArmBalloonActive && (DateTime.UtcNow - _pendingArmBalloonShownUtc).TotalMinutes < 5)
             {
                 _pendingArmBalloonActive = false;
                 var snap = _telemetry?.LatestSnapshot;
-                if (snap != null && snap.ControllerOnline && snap.ObsConnected && !snap.RecordingActive && !snap.ReplayBufferActive)
+                if (snap != null && snap.ControllerOnline && snap.ObsConnected && !snap.RecordingActive && !snap.ReplayBufferActive && !snap.CaptureFrozen)
                 {
                     _ = TriggerToggleRecordAsync();
                     return;
@@ -1467,9 +1475,48 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         }
     }
 
+    private async Task TriggerRehookCaptureAsync()
+    {
+        try
+        {
+            using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var resp = await _http.PostAsync($"{BaseUrl}/api/capture/rehook", content);
+            _telemetry?.ForceRefreshSlowPoll();
+            if (resp.IsSuccessStatusCode)
+            {
+                ShowBalloon("ZeroFrame", "Re-hooking OBS game capture…");
+            }
+            else
+            {
+                PlayWarningChimeIfEnabled();
+                ShowBalloon("ZeroFrame", "Could not re-hook OBS game capture — open Studio to check OBS.", ToolTipIcon.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            PlayWarningChimeIfEnabled();
+            ShowBalloon("ZeroFrame", $"Could not reach capture controller: {ex.Message}", ToolTipIcon.Warning);
+        }
+    }
+
     private void HandleNotRecordingWarning(WidgetTelemetrySnapshot snap, string reason)
     {
-        if (!_notRecordingAlertItem.Checked || _isQuitting) return;
+        if (_isQuitting) return;
+        if (string.Equals(reason, "capture_frozen", StringComparison.Ordinal))
+        {
+            _pendingArmBalloonActive = false;
+            _pendingRehookBalloonActive = true;
+            _pendingRehookBalloonShownUtc = DateTime.UtcNow;
+            ShowBalloon(
+                "ZeroFrame — Capture Frozen",
+                "OBS game capture froze — click to re-hook",
+                ToolTipIcon.Warning,
+                timeoutMs: 6000
+            );
+            return;
+        }
+        if (!_notRecordingAlertItem.Checked) return;
+        _pendingRehookBalloonActive = false;
         string gameName = SupportedGameDetector.GetDisplayName(snap.ActiveProcess, snap.Game);
         string body = reason switch
         {
@@ -1487,6 +1534,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         if (icon != ToolTipIcon.Warning)
         {
             _pendingArmBalloonActive = false;
+            _pendingRehookBalloonActive = false;
         }
         _trayIcon.BalloonTipIcon = icon;
         _trayIcon.BalloonTipTitle = title;

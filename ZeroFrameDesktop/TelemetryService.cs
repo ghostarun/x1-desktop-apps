@@ -404,7 +404,9 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     private volatile bool _notRecordingAlertEnabled = true;
     private DateTime? _supportedGameSinceUtc;
     private DateTime? _unarmedSinceUtc;
+    private DateTime? _matchDetectorRunningSinceUtc;
     private bool _notRecordingBalloonFiredForSession;
+    private bool _captureFrozenBalloonFiredForSession;
     private int _lastQueueAlertSeq;
     private DateTime? _recStartedUtc;
     private bool _wasRecording;
@@ -498,7 +500,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                 || snap.InactivityKickEpoch.HasValue;
             bool supportedGameUnarmed = !string.IsNullOrEmpty(snap.ActiveProcess)
                 && SupportedGameDetector.IsSupportedProcess(snap.ActiveProcess)
-                && (!snap.ControllerOnline || !snap.ObsConnected || (!snap.RecordingActive && !snap.ReplayBufferActive));
+                && (!snap.ControllerOnline || !snap.ObsConnected || snap.CaptureFrozen || (!snap.RecordingActive && !snap.ReplayBufferActive));
             bool effectiveZeroImpact = !_diagnosticWatchActive && _telemetryMode == "zero_impact";
             int delayMs = inQueueOrAlert || supportedGameUnarmed
                 ? 2000
@@ -524,6 +526,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         var rtss = readRtss ? _rtssReader.TryReadActiveGame() : null;
         bool rtssRunning = readRtss && (rtss != null || _rtssReader.IsConnected);
         int? activePid = null;
+        bool valorantWatcherFieldPresent = false;
         var next = new WidgetTelemetrySnapshot { Rtss = rtss };
 
         try
@@ -548,6 +551,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
 
             if (root.TryGetProperty("gameWatcher", out var gw) && gw.ValueKind == JsonValueKind.Object)
             {
+                next.ActiveGame = GetNullableStr(gw, "activeGame");
                 next.ActiveProcess = GetNullableStr(gw, "activeProcess");
                 next.ControllerGameActive = string.Equals(GetNullableStr(gw, "state"), "GAME_ACTIVE", StringComparison.OrdinalIgnoreCase);
                 if (gw.TryGetProperty("activePid", out var pidEl) && pidEl.ValueKind == JsonValueKind.Number && pidEl.TryGetInt32(out int parsedPid) && parsedPid > 0)
@@ -559,14 +563,28 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             if (root.TryGetProperty("matchDetector", out var md) && md.ValueKind == JsonValueKind.Object)
             {
                 next.MatchDetectorEnabled = GetBool(md, "enabled", true);
+                next.MatchDetectorRunning = GetBool(md, "running", false);
+                next.CaptureFrozen = GetBool(md, "captureFrozen", false);
                 next.MatchState = GetStr(md, "state", "idle");
                 next.QueuePhase = GetNullableStr(md, "queuePhase");
                 var queueStartedRaw = GetNullableStr(md, "queueStartedAt");
-                next.QueueStartedUtc = !string.IsNullOrWhiteSpace(queueStartedRaw)
-                    && DateTime.TryParse(queueStartedRaw, System.Globalization.CultureInfo.InvariantCulture,
-                        System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var qs)
-                    ? qs
-                    : null;
+                next.QueueStartedUtc = ParseUtcTimestamp(queueStartedRaw);
+                var lastCheckedRaw = GetNullableStr(md, "lastCheckedAt");
+                next.MatchDetectorLastCheckedUtc = ParseUtcTimestamp(lastCheckedRaw);
+            }
+
+            if (root.TryGetProperty("valorantLogWatcher", out var vlw) && vlw.ValueKind == JsonValueKind.Object)
+            {
+                if (vlw.TryGetProperty("running", out var vrEl) && (vrEl.ValueKind == JsonValueKind.True || vrEl.ValueKind == JsonValueKind.False))
+                {
+                    valorantWatcherFieldPresent = true;
+                    next.ValorantWatcherActive = vrEl.GetBoolean();
+                }
+                else if (vlw.TryGetProperty("watching", out var vwEl) && (vwEl.ValueKind == JsonValueKind.True || vwEl.ValueKind == JsonValueKind.False))
+                {
+                    valorantWatcherFieldPresent = true;
+                    next.ValorantWatcherActive = vwEl.GetBoolean();
+                }
             }
 
             if (root.TryGetProperty("obsStats", out var os) && os.ValueKind == JsonValueKind.Object)
@@ -821,13 +839,39 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             }
         }
 
-        // Vanguard-safe DXGI ETW fallback:
-        // Keep ETW completely dormant (0% CPU) whenever idle, in zero_impact mode, or when RTSS works (e.g. OW2 / THE FINALS).
-        // Activate only when a game is running and RTSS returns null for >= 2 consecutive polls (e.g. VALORANT).
+        // Vanguard-safe DXGI ETW reader:
+        // - For Overwatch 2: prefer ETW over RTSS whenever available (avoids RTSS Alt-Tab freeze),
+        //   while still detecting RTSS OW2 conflict and falling back to RTSS if ETW lacks permissions.
+        // - For other games (e.g. VALORANT): keep ETW dormant when RTSS works; activate after >= 2 null polls.
+        bool isOverwatch2 = string.Equals(next.ActiveGame, "overwatch2", StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrEmpty(next.ActiveProcess)
+                && string.Equals(Path.GetFileNameWithoutExtension(next.ActiveProcess), "Overwatch", StringComparison.OrdinalIgnoreCase));
+        bool rtssHasOw2 = rtss != null && (
+            string.Equals(rtss.AppName, "Overwatch.exe", StringComparison.OrdinalIgnoreCase)
+            || rtss.AppName.Contains("overwatch", StringComparison.OrdinalIgnoreCase));
+        next.RtssOw2Conflict = isOverwatch2 && rtssHasOw2;
+
         if (!readRtss || string.IsNullOrEmpty(next.ActiveProcess))
         {
             _consecutiveRtssNullPolls = 0;
             _etwReader.Stop();
+        }
+        else if (isOverwatch2)
+        {
+            _consecutiveRtssNullPolls = 0;
+            if (!_etwReader.PermissionRequired)
+            {
+                int? targetPid = activePid ?? SupportedGameDetector.FindProcessId(next.ActiveProcess);
+                if (targetPid.HasValue && targetPid.Value > 0)
+                {
+                    _etwReader.EnsureStartedForProcess(targetPid.Value, next.ActiveProcess);
+                    var etwReading = _etwReader.TryRead(targetPid.Value, next.ActiveProcess);
+                    if (etwReading != null)
+                    {
+                        next.Rtss = etwReading;
+                    }
+                }
+            }
         }
         else if (next.Rtss != null)
         {
@@ -853,48 +897,119 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         }
         next.EtwPermissionRequired = _etwReader.PermissionRequired;
 
-        // Unmissable "Not Recording / OBS Not Armed" safeguard tracking:
-        // Fires once per game session if a supported game is active for > 12s and OBS is offline/unarmed.
+        // Honest banner logic:
+        // 1) "capture_frozen" fires BOTH in standby AND while recording when CaptureFrozen && ObsConnected && !IsNullOrEmpty(ActiveGame).
+        // 2) "not_armed" is suppressed during healthy full_match auto-match standby.
         bool supportedGameActive = !string.IsNullOrEmpty(next.ActiveProcess)
             && SupportedGameDetector.IsSupportedProcess(next.ActiveProcess);
         bool isUnarmed = !next.ControllerOnline
             || !next.ObsConnected
             || (!next.RecordingActive && !next.ReplayBufferActive);
+        bool isCaptureFrozen = next.ControllerOnline
+            && next.CaptureFrozen
+            && next.ObsConnected
+            && !string.IsNullOrEmpty(next.ActiveGame);
         string? notRecordingReason = null;
         bool fireBalloon = false;
         DateTime nowUtc = DateTime.UtcNow;
 
+        bool isValorant = string.Equals(next.ActiveGame, "valorant", StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrEmpty(next.ActiveProcess)
+                && next.ActiveProcess.Contains("valorant", StringComparison.OrdinalIgnoreCase));
+        bool isOw2OrFinals = isOverwatch2
+            || string.Equals(next.ActiveGame, "the_finals", StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrEmpty(next.ActiveProcess)
+                && next.ActiveProcess.Contains("discovery", StringComparison.OrdinalIgnoreCase));
+
         lock (_lock)
         {
-            if (!supportedGameActive)
+            if (next.MatchDetectorRunning && next.ControllerOnline)
             {
-                _supportedGameSinceUtc = null;
-                _unarmedSinceUtc = null;
-                _notRecordingBalloonFiredForSession = false;
+                _matchDetectorRunningSinceUtc ??= nowUtc;
             }
             else
             {
-                _supportedGameSinceUtc ??= nowUtc;
-                if (!_notRecordingAlertEnabled || !isUnarmed)
+                _matchDetectorRunningSinceUtc = null;
+            }
+
+            bool matchDetectorHealthy = false;
+            if (next.MatchDetectorRunning)
+            {
+                if (next.MatchDetectorLastCheckedUtc.HasValue)
                 {
+                    matchDetectorHealthy = (nowUtc - next.MatchDetectorLastCheckedUtc.Value).TotalSeconds <= 60;
+                }
+                else if (_matchDetectorRunningSinceUtc.HasValue)
+                {
+                    matchDetectorHealthy = (nowUtc - _matchDetectorRunningSinceUtc.Value).TotalSeconds <= 30;
+                }
+            }
+
+            bool valorantHealthy = valorantWatcherFieldPresent
+                ? next.ValorantWatcherActive
+                : next.ObsConnected;
+
+            bool healthyFullMatchStandby = string.Equals(next.Mode, "full_match", StringComparison.OrdinalIgnoreCase)
+                && next.ControllerOnline
+                && next.ObsConnected
+                && !next.CaptureFrozen
+                && ((isValorant && valorantHealthy) || (isOw2OrFinals && matchDetectorHealthy));
+            next.HealthyFullMatchStandby = healthyFullMatchStandby;
+
+            if (isCaptureFrozen)
+            {
+                _unarmedSinceUtc = null;
+                notRecordingReason = "capture_frozen";
+                next.NotRecordingAlertActive = true;
+                next.NotRecordingAlertKind = "capture_frozen";
+                next.AlertSeverity = "warn";
+                next.AlertTitle = "CAPTURE FROZEN · CLICK TO REHOOK";
+                if (!_captureFrozenBalloonFiredForSession)
+                {
+                    _captureFrozenBalloonFiredForSession = true;
+                    fireBalloon = true;
+                }
+            }
+            else
+            {
+                _captureFrozenBalloonFiredForSession = false;
+                if (!supportedGameActive)
+                {
+                    _supportedGameSinceUtc = null;
                     _unarmedSinceUtc = null;
+                    _notRecordingBalloonFiredForSession = false;
                 }
                 else
                 {
-                    _unarmedSinceUtc ??= nowUtc;
-                    bool sessionPastGrace = (nowUtc - _supportedGameSinceUtc.Value) >= NotRecordingGracePeriod;
-                    bool unarmedPastGrace = (nowUtc - _unarmedSinceUtc.Value) >= NotRecordingGracePeriod;
-                    if (sessionPastGrace && unarmedPastGrace)
+                    _supportedGameSinceUtc ??= nowUtc;
+                    if (!_notRecordingAlertEnabled || !isUnarmed || (next.ControllerOnline && next.ObsConnected && healthyFullMatchStandby))
                     {
-                        notRecordingReason = !next.ControllerOnline
-                            ? "controller_offline"
-                            : (!next.ObsConnected ? "obs_offline" : "not_armed");
-                        next.NotRecordingAlertActive = true;
-                        next.NotRecordingAlertKind = notRecordingReason;
-                        if (!_notRecordingBalloonFiredForSession)
+                        _unarmedSinceUtc = null;
+                    }
+                    else
+                    {
+                        _unarmedSinceUtc ??= nowUtc;
+                        bool sessionPastGrace = (nowUtc - _supportedGameSinceUtc.Value) >= NotRecordingGracePeriod;
+                        bool unarmedPastGrace = (nowUtc - _unarmedSinceUtc.Value) >= NotRecordingGracePeriod;
+                        if (sessionPastGrace && unarmedPastGrace)
                         {
-                            _notRecordingBalloonFiredForSession = true;
-                            fireBalloon = true;
+                            notRecordingReason = !next.ControllerOnline
+                                ? "controller_offline"
+                                : (!next.ObsConnected ? "obs_offline" : "not_armed");
+                            next.NotRecordingAlertActive = true;
+                            next.NotRecordingAlertKind = notRecordingReason;
+                            next.AlertSeverity = "error";
+                            next.AlertTitle = notRecordingReason switch
+                            {
+                                "controller_offline" => "NOT RECORDING · CONTROLLER OFFLINE",
+                                "obs_offline" => "OBS OFFLINE · NOT RECORDING — CLICK",
+                                _ => "NOT RECORDING · OBS NOT ARMED — CLICK"
+                            };
+                            if (!_notRecordingBalloonFiredForSession)
+                            {
+                                _notRecordingBalloonFiredForSession = true;
+                                fireBalloon = true;
+                            }
                         }
                     }
                 }
@@ -1046,6 +1161,13 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         if (name.Contains("Mic", StringComparison.OrdinalIgnoreCase)) return "Mic";
         return name.Length <= 8 ? name : name[..7] + "…";
     }
+
+    private static DateTime? ParseUtcTimestamp(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw)
+        && DateTime.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed)
+            ? parsed
+            : null;
 
     private static bool GetBool(JsonElement el, string prop, bool fallback = false) =>
         el.TryGetProperty(prop, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)

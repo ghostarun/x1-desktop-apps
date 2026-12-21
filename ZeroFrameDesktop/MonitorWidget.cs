@@ -94,6 +94,7 @@ internal sealed class WidgetTelemetrySnapshot
     public bool ReplayBufferActive { get; set; }
     public string Mode { get; set; } = "full_match";
     public string Game { get; set; } = "overwatch2";
+    public string? ActiveGame { get; set; }
     public string? ActiveProcess { get; set; }
     /// <summary>True only when the controller's GameWatcher explicitly reports state == GAME_ACTIVE (never inferred from RTSS).</summary>
     public bool ControllerGameActive { get; set; }
@@ -103,6 +104,12 @@ internal sealed class WidgetTelemetrySnapshot
     /// <summary>UTC time the confirmed matchmaking search started (null unless QueuePhase == "searching").</summary>
     public DateTime? QueueStartedUtc { get; set; }
     public bool MatchDetectorEnabled { get; set; } = true;
+    public bool MatchDetectorRunning { get; set; }
+    public bool CaptureFrozen { get; set; }
+    public DateTime? MatchDetectorLastCheckedUtc { get; set; }
+    public bool ValorantWatcherActive { get; set; }
+    public bool RtssOw2Conflict { get; set; }
+    public bool HealthyFullMatchStandby { get; set; }
     public double ObsFps { get; set; }
     public double ObsFrameTimeMs { get; set; }
     public double RenderLagPct { get; set; }
@@ -133,10 +140,12 @@ internal sealed class WidgetTelemetrySnapshot
     public bool WebcamEnabled { get; set; }
     public bool WebcamActuallyActive { get; set; }
     public string? WebcamDevice { get; set; }
-    /// <summary>True when a supported game has been active > 12s while controller/OBS is offline or neither REC nor Replay is active.</summary>
+    /// <summary>True when a supported game is active with a capture/recording warning (including capture_frozen in standby or recording).</summary>
     public bool NotRecordingAlertActive { get; set; }
-    /// <summary>"controller_offline" | "obs_offline" | "not_armed" when NotRecordingAlertActive is true.</summary>
+    /// <summary>"controller_offline" | "obs_offline" | "not_armed" | "capture_frozen" when NotRecordingAlertActive is true.</summary>
     public string? NotRecordingAlertKind { get; set; }
+    public string? AlertSeverity { get; set; }
+    public string? AlertTitle { get; set; }
     /// <summary>True when Studio Diagnostic Watch is armed/recording (temporarily forces PerfLogger & RTSS on without overwriting prefs).</summary>
     public bool DiagnosticWatchActive { get; set; }
     /// <summary>True when DXGI ETW fallback could not start due to ERROR_ACCESS_DENIED (requires elevation or Performance Log Users group).</summary>
@@ -224,6 +233,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
     private readonly bool _rtssInstalled = File.Exists(RtssExePath);
     private bool _rtssRunning;
     private volatile bool _camTogglePending;
+    private string? _statusFeedbackText;
+    private DateTime _statusFeedbackUntilUtc = DateTime.MinValue;
     private static readonly HttpClient WidgetHttp = new() { Timeout = TimeSpan.FromSeconds(3) };
 
     // Reusable GDI fonts (disposed cleanly on FormClosed)
@@ -1105,11 +1116,28 @@ internal sealed class ZeroFrameMonitorWidget : Form
             case "toggle_rec":
                 _onToggleRecord();
                 break;
+            case "rehook_capture":
+                _statusFeedbackText = "Re-hooking OBS game capture…";
+                _statusFeedbackUntilUtc = DateTime.UtcNow.AddSeconds(4);
+                Invalidate();
+                _ = RehookCaptureAsync();
+                break;
             case "arm_recording":
-                if (_snap.ControllerOnline && _snap.ObsConnected && !_snap.RecordingActive && !_snap.ReplayBufferActive)
+                if (string.Equals(_snap.NotRecordingAlertKind, "capture_frozen", StringComparison.Ordinal))
+                {
+                    _statusFeedbackText = "Re-hooking OBS game capture…";
+                    _statusFeedbackUntilUtc = DateTime.UtcNow.AddSeconds(4);
+                    Invalidate();
+                    _ = RehookCaptureAsync();
+                }
+                else if (_snap.ControllerOnline && _snap.ObsConnected && !_snap.RecordingActive && !_snap.ReplayBufferActive)
+                {
                     _onToggleRecord();
+                }
                 else
+                {
                     _onOpenStudio();
+                }
                 break;
             case "save_replay":
                 _onSaveReplay();
@@ -1164,19 +1192,22 @@ internal sealed class ZeroFrameMonitorWidget : Form
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         _hitboxes.Clear();
 
-        // Outer matte shell + peripheral-vision top accent bar (Red = REC or Not Recording Alert, Green = Ready/Idle, Amber = Offline)
+        // Outer matte shell + peripheral-vision top accent bar (Amber = Capture Frozen/Offline, Red = REC or Not Recording Alert, Green = Ready/Idle)
         var outerRect = new Rectangle(0, 0, Width - 1, Height - 1);
         bool notRecAlert = HasActiveNotRecordingBanner();
-        Color accentCol = notRecAlert
-            ? ColRed
-            : !_snap.ControllerOnline || !_snap.ObsConnected
-                ? ColAmber
-                : _snap.RecordingActive
-                    ? ColRed
-                    : ColGreen;
+        bool isCaptureFrozen = notRecAlert && string.Equals(_snap.NotRecordingAlertKind, "capture_frozen", StringComparison.Ordinal);
+        Color accentCol = isCaptureFrozen
+            ? ColAmber
+            : notRecAlert
+                ? ColRed
+                : !_snap.ControllerOnline || !_snap.ObsConnected
+                    ? ColAmber
+                    : _snap.RecordingActive
+                        ? ColRed
+                        : ColGreen;
 
         using (var bgBrush = new SolidBrush(ColBg))
-        using (var borderPen = new Pen(notRecAlert ? ColRed : ColBorder, notRecAlert ? 1.5f : 1.2f))
+        using (var borderPen = new Pen(isCaptureFrozen ? ColAmber : (notRecAlert ? ColRed : ColBorder), notRecAlert ? 1.5f : 1.2f))
         using (var outerPath = CreateRoundedRect(outerRect, 12))
         {
             g.FillPath(bgBrush, outerPath);
@@ -1194,20 +1225,33 @@ internal sealed class ZeroFrameMonitorWidget : Form
         // ─── HEADER BAR (Always shows live Recording Status + Match State) ───
         y = DrawHeader(g, pad, y, innerW);
 
-        // Unmissable red NOT RECORDING / OBS NOT ARMED safeguard banner (clickable to arm or open Studio)
+        // Unmissable safeguard banner (amber = capture_frozen click to rehook; red = not armed/offline)
         if (notRecAlert)
         {
-            string bannerText = _snap.NotRecordingAlertKind switch
-            {
-                "controller_offline" => "⚠ NOT RECORDING · CONTROLLER OFFLINE",
-                "obs_offline" => "⚠ OBS OFFLINE · NOT RECORDING — CLICK",
-                _ => "⚠ NOT RECORDING · OBS NOT ARMED — CLICK"
-            };
+            bool showFeedback = isCaptureFrozen
+                && DateTime.UtcNow < _statusFeedbackUntilUtc
+                && !string.IsNullOrEmpty(_statusFeedbackText);
+            string bannerText = showFeedback
+                ? _statusFeedbackText!
+                : _snap.NotRecordingAlertKind switch
+                {
+                    "capture_frozen" => "⚠ CAPTURE FROZEN · CLICK TO REHOOK",
+                    "controller_offline" => "⚠ NOT RECORDING · CONTROLLER OFFLINE",
+                    "obs_offline" => "⚠ OBS OFFLINE · NOT RECORDING — CLICK",
+                    _ => "⚠ NOT RECORDING · OBS NOT ARMED — CLICK"
+                };
+            string bannerAction = isCaptureFrozen ? "rehook_capture" : "arm_recording";
             var nrRect = new Rectangle(pad, y + 4, innerW, 26);
-            _hitboxes.Add((nrRect, "arm_recording"));
-            bool hovered = _hoveredAction == "arm_recording";
-            using var nrBg = new SolidBrush(hovered ? Color.FromArgb(245, 200, 34, 42) : Color.FromArgb(238, 168, 22, 32));
-            using var nrBorder = new Pen(Color.FromArgb(255, 255, 130, 120), 1.4f);
+            _hitboxes.Add((nrRect, bannerAction));
+            bool hovered = _hoveredAction == bannerAction;
+            Color fillCol = isCaptureFrozen
+                ? (hovered ? Color.FromArgb(245, 204, 118, 20) : Color.FromArgb(238, 172, 92, 14))
+                : (hovered ? Color.FromArgb(245, 200, 34, 42) : Color.FromArgb(238, 168, 22, 32));
+            Color strokeCol = isCaptureFrozen
+                ? ColAmber
+                : Color.FromArgb(255, 255, 130, 120);
+            using var nrBg = new SolidBrush(fillCol);
+            using var nrBorder = new Pen(strokeCol, 1.4f);
             using var nrPath = CreateRoundedRect(nrRect, 6);
             g.FillPath(nrBg, nrPath);
             g.DrawPath(nrBorder, nrPath);
@@ -1355,11 +1399,23 @@ internal sealed class ZeroFrameMonitorWidget : Form
             pillBg = ColGreenSoft;
             statusText = "F8 CLIP READY";
         }
+        else if (string.Equals(_snap.NotRecordingAlertKind, "capture_frozen", StringComparison.Ordinal))
+        {
+            dotCol = ColAmber;
+            pillBg = Color.FromArgb(46, 242, 212, 138);
+            statusText = "CAPTURE FROZEN";
+        }
         else if (HasActiveNotRecordingBanner())
         {
             dotCol = ColRed;
             pillBg = ColRedSoft;
             statusText = "NOT RECORDING";
+        }
+        else if (_snap.HealthyFullMatchStandby)
+        {
+            dotCol = ColGreen;
+            pillBg = ColGreenSoft;
+            statusText = "STANDBY · AUTO";
         }
         else
         {
@@ -1510,15 +1566,21 @@ internal sealed class ZeroFrameMonitorWidget : Form
         }
         else
         {
+            bool rtssOw2Hint = _snap.RtssOw2Conflict && !HasActiveNotRecordingBanner();
             string srcTag = _snap.Rtss != null
                 ? (isLiveEtw
                     ? $"ETW · {TrimLabel(_snap.Rtss.AppName, 16)}"
-                    : $"RTSS · {TrimLabel(_snap.Rtss.AppName, 16)}")
+                    : (rtssOw2Hint
+                        ? "RTSS · OW2 (exclude in RTSS)"
+                        : $"RTSS · {TrimLabel(_snap.Rtss.AppName, 16)}"))
                 : usingCachedRtss
                     ? (isCachedEtw ? "ETW · Alt-Tabbed" : "RTSS · Alt-Tabbed")
                     : (_snap.ObsConnected ? "OBS Capture" : "No Signal");
             float srcW = g.MeasureString(srcTag, _fSmall).Width;
-            using var srcBrush = new SolidBrush(_snap.Rtss != null ? (isLiveEtw ? ColGreen : ColBlue) : ColMuted);
+            Color srcCol = _snap.Rtss != null
+                ? (isLiveEtw ? ColGreen : (rtssOw2Hint ? ColAmber : ColBlue))
+                : ColMuted;
+            using var srcBrush = new SolidBrush(srcCol);
             g.DrawString(srcTag, _fSmall, srcBrush, x + w - srcW - 10, y + 8);
         }
 
@@ -1532,9 +1594,15 @@ internal sealed class ZeroFrameMonitorWidget : Form
         var plot = new Rectangle(x + 10, y + 46, w - 20, 58);
         DrawSparkline(g, plot);
 
-        // Footer comparison strip: Recording ON vs OFF live delta
+        // Footer comparison strip: Recording ON vs OFF live delta (or RTSS OW2 conflict warning)
         string footer;
-        if (avgRecOn.HasValue && avgRecOff.HasValue && avgRecOff.Value > 1)
+        Color footerColor = ColMuted;
+        if (_snap.RtssOw2Conflict && !HasActiveNotRecordingBanner())
+        {
+            footer = "RTSS hooked OW2 — disable OW2 in RTSS to prevent Alt-Tab freeze";
+            footerColor = ColAmber;
+        }
+        else if (avgRecOn.HasValue && avgRecOff.HasValue && avgRecOff.Value > 1)
         {
             double pct = ((avgRecOn.Value - avgRecOff.Value) / avgRecOff.Value) * 100.0;
             footer = $"REC ON {avgRecOn.Value:F0} fps  vs  OFF {avgRecOff.Value:F0} fps  ({pct:+0.0;-0.0;0.0}%)";
@@ -1557,7 +1625,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
         {
             footer = "Red = Recording ON  ·  Green = Recording OFF";
         }
-        g.DrawString(footer, _fSmall, mut, x + 10, y + 108);
+        using var footerBrush = new SolidBrush(footerColor);
+        g.DrawString(footer, _fSmall, footerBrush, x + 10, y + 108);
 
         return y + h;
     }
@@ -1788,6 +1857,50 @@ internal sealed class ZeroFrameMonitorWidget : Form
         _telemetry.SetTelemetryMode(next);
         RefreshLayoutHeight();
         SyncVisibilityForGameState(_lastKnownGameRunning);
+    }
+
+    private async Task RehookCaptureAsync()
+    {
+        try
+        {
+            using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var resp = await WidgetHttp.PostAsync($"{_telemetry.BaseUrl}/api/capture/rehook", content).ConfigureAwait(false);
+            _telemetry.ForceRefreshSlowPoll();
+            await _telemetry.PollOnceAsync().ConfigureAwait(false);
+            if (!IsDisposed && IsHandleCreated)
+            {
+                try
+                {
+                    BeginInvoke(() =>
+                    {
+                        if (IsDisposed) return;
+                        _statusFeedbackText = resp.IsSuccessStatusCode
+                            ? "Re-hook requested — refreshing capture…"
+                            : "Re-hook failed — open Studio to check OBS";
+                        _statusFeedbackUntilUtc = DateTime.UtcNow.AddSeconds(3);
+                        if (Visible) Invalidate();
+                    });
+                }
+                catch { }
+            }
+        }
+        catch
+        {
+            if (!IsDisposed && IsHandleCreated)
+            {
+                try
+                {
+                    BeginInvoke(() =>
+                    {
+                        if (IsDisposed) return;
+                        _statusFeedbackText = "Could not reach controller to re-hook";
+                        _statusFeedbackUntilUtc = DateTime.UtcNow.AddSeconds(3);
+                        if (Visible) Invalidate();
+                    });
+                }
+                catch { }
+            }
+        }
     }
 
     private async Task SendControlAsync(HttpMethod method, string path, string json)
