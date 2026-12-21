@@ -844,6 +844,12 @@ internal sealed class ZeroFrameMonitorWidget : Form
         discordMenuItem.Click += (_, _) => _ = ToggleAlertChannelAsync("discord");
         menu.Items.Add(discordMenuItem);
 
+        menu.Opening += (_, _) =>
+        {
+            ntfyMenuItem.Checked = _snap.AlertMasterEnabled && _snap.NtfyEnabled;
+            discordMenuItem.Checked = _snap.AlertMasterEnabled && _snap.DiscordEnabled;
+        };
+
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Hide Widget", null, (_, _) => HideWidget());
         return menu;
@@ -941,10 +947,10 @@ internal sealed class ZeroFrameMonitorWidget : Form
             _history.Clear();
             _history.AddRange(_telemetry.GetHistoryCopy());
         }
-        else
+        else if (next.Rtss != null)
         {
-            double sampleFps = next.Rtss != null ? next.Rtss.Fps : next.ObsFps;
-            double sampleFt = next.Rtss != null ? next.Rtss.FrameTimeMs : next.ObsFrameTimeMs;
+            double sampleFps = next.Rtss.Fps;
+            double sampleFt = next.Rtss.FrameTimeMs;
             if (sampleFps > 0.1)
             {
                 _history.Add(new FpsSample
@@ -952,7 +958,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
                     Fps = sampleFps,
                     FrameTimeMs = sampleFt,
                     RecordingActive = next.RecordingActive,
-                    FromRtss = next.Rtss != null
+                    FromRtss = true
                 });
                 if (_history.Count > HistoryCapacity)
                 {
@@ -973,7 +979,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
         bool gameRunning = next.Rtss != null || !string.IsNullOrEmpty(next.ActiveProcess);
         bool onSecondary = Screen.AllScreens.Length > 1 && !Screen.FromControl(this).Primary;
-        bool wantTopMost = _prefs.AlwaysOnTop && (!gameRunning || onSecondary);
+        bool wantTopMost = _prefs.AlwaysOnTop && (IsTestPreviewActive() || !gameRunning || onSecondary);
         if (TopMost != wantTopMost) TopMost = wantTopMost;
 
         bool bannerNow = HasActiveNotRecordingBanner();
@@ -1113,7 +1119,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         _hitboxes.Clear();
 
-        // Outer matte shell + peripheral-vision top accent bar (Red = REC or Not Recording Alert, Green = IDLE, Cobalt = Replay, Amber = Offline)
+        // Outer matte shell + peripheral-vision top accent bar (Red = REC or Not Recording Alert, Green = Ready/Idle, Amber = Offline)
         var outerRect = new Rectangle(0, 0, Width - 1, Height - 1);
         bool notRecAlert = HasActiveNotRecordingBanner();
         Color accentCol = notRecAlert
@@ -1122,9 +1128,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
                 ? ColAmber
                 : _snap.RecordingActive
                     ? ColRed
-                    : _snap.ReplayBufferActive
-                        ? ColBlue
-                        : ColGreen;
+                    : ColGreen;
 
         using (var bgBrush = new SolidBrush(ColBg))
         using (var borderPen = new Pen(notRecAlert ? ColRed : ColBorder, notRecAlert ? 1.5f : 1.2f))
@@ -1302,9 +1306,9 @@ internal sealed class ZeroFrameMonitorWidget : Form
         }
         else if (_snap.ReplayBufferActive)
         {
-            dotCol = ColBlue;
-            pillBg = ColBlueSoft;
-            statusText = "REPLAY ARMED";
+            dotCol = ColGreen;
+            pillBg = ColGreenSoft;
+            statusText = "F8 CLIP READY";
         }
         else if (HasActiveNotRecordingBanner())
         {
@@ -1559,17 +1563,22 @@ internal sealed class ZeroFrameMonitorWidget : Form
         int gap = 6;
         int tileW = (w - gap * 3) / 4;
 
-        string modeVal = _snap.Mode == "full_match" ? "Full Match" : "Replay";
+        string modeVal = _snap.Mode switch
+        {
+            "full_match" => "Full Match",
+            "session_continuous" => "Continuous",
+            _ => "Replay"
+        };
         string lagVal = $"{Math.Max(_snap.RenderLagPct, _snap.EncodeLagPct):F2}%";
         Color lagCol = Math.Max(_snap.RenderLagPct, _snap.EncodeLagPct) >= 1.0 ? ColAmber : ColGreen;
-        string hypeVal = _isMicHypeEnabled() ? "Armed" : "Off";
+        string obsFpsVal = _snap.ObsFps > 0.1 ? $"{_snap.ObsFps:F0} FPS" : "Auto";
 
         var (samples, drops, _, logActive) = _perfLogger.GetCompactStats();
         string logVal = drops > 0 ? $"{drops} drops" : (logActive ? $"1Hz ({samples})" : "Armed");
         Color logCol = drops > 0 ? ColRed : (logActive ? ColGreen : ColMuted);
 
         DrawStatTile(g, new Rectangle(x, y, tileW, h), "MODE", modeVal, ColText);
-        DrawStatTile(g, new Rectangle(x + (tileW + gap), y, tileW, h), "PROFILE", "VBR 6.5M", ColText);
+        DrawStatTile(g, new Rectangle(x + (tileW + gap), y, tileW, h), "OBS FPS", obsFpsVal, ColText);
         DrawStatTile(g, new Rectangle(x + (tileW + gap) * 2, y, tileW, h), "OBS LAG", lagVal, lagCol);
         DrawStatTile(g, new Rectangle(x + (tileW + gap) * 3, y, tileW, h), "PERF LOG", logVal, logCol);
 
@@ -1762,34 +1771,45 @@ internal sealed class ZeroFrameMonitorWidget : Form
         return Task.Run(() => SendControlAsync(HttpMethod.Post, "/api/capture/mode", $"{{\"mode\":\"{next}\"}}"));
     }
 
-    /// <summary>2x2 mid-game control grid (54px): FPS tracker mode, Ultra mode, Webcam, Clipping mode.</summary>
+    /// <summary>2x2 mid-game control grid (54px): Capture mode, Primary action (Save Clip / Start-Stop Rec), Webcam, FPS telemetry log.</summary>
     private void DrawMidGameControls(Graphics g, int x, int y, int w)
     {
         int gap = 6, pillH = 24;
         int pillW = (w - gap) / 2;
         int row2 = y + pillH + gap;
 
-        string fpsLabel = _prefs.TelemetryMode switch
+        string modeLabel = _snap.CaptureMode switch
         {
-            "zero_impact" => "○ FPS: Zero",
-            "live_metrics" => "● FPS: Live",
-            _ => "● FPS: Record"
+            "competitive_replay" => "Mode: F8 Clip",
+            "session_continuous" => "Mode: Continuous",
+            _ => "Mode: Full Match"
         };
-        DrawAlertTogglePill(g, new Rectangle(x, y, pillW, pillH), fpsLabel, "cycle_fps", !IsZeroImpact(), ColBlue);
+        DrawAlertTogglePill(g, new Rectangle(x, y, pillW, pillH), modeLabel, "cycle_clip_mode", true, ColBlue);
 
-        bool ultra = _snap.UltraGamingMode;
-        DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, y, pillW, pillH), ultra ? "ULTRA: ON" : "ULTRA: OFF", "toggle_ultra", true, ultra ? ColGreen : ColAmber);
+        bool isReplayMode = string.Equals(_snap.CaptureMode, "competitive_replay", StringComparison.OrdinalIgnoreCase);
+        if (isReplayMode)
+        {
+            DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, y, pillW, pillH), "Save Clip (F8)", "save_replay", _snap.ReplayBufferActive, ColGreen);
+        }
+        else if (_snap.RecordingActive)
+        {
+            DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, y, pillW, pillH), "Stop Rec (F9)", "toggle_rec", true, ColRed);
+        }
+        else
+        {
+            DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, y, pillW, pillH), "Start Rec (F9)", "toggle_rec", true, ColGreen);
+        }
 
         bool cam = _snap.WebcamEnabled;
-        DrawAlertTogglePill(g, new Rectangle(x, row2, pillW, pillH), cam ? "● CAM ON" : "○ CAM OFF", "toggle_cam", cam, ColGreen);
+        DrawAlertTogglePill(g, new Rectangle(x, row2, pillW, pillH), cam ? "● Cam ON" : "○ Cam OFF", "toggle_cam", cam, ColGreen);
 
-        string clipLabel = _snap.CaptureMode switch
+        string fpsLabel = _prefs.TelemetryMode switch
         {
-            "competitive_replay" => "Replay F8",
-            "session_continuous" => "Continuous",
-            _ => "Auto Match"
+            "zero_impact" => "FPS Log: Off",
+            "live_metrics" => "FPS Log: Live",
+            _ => "FPS Log: Save"
         };
-        DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, row2, pillW, pillH), "Clip: " + clipLabel, "cycle_clip_mode", true, ColBlue);
+        DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, row2, pillW, pillH), fpsLabel, "cycle_fps", !IsZeroImpact(), ColBlue);
     }
 
     private void DrawQuickActionsModule(Graphics g, int x, int y, int w)

@@ -189,6 +189,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     private readonly SynchronizationContext _uiSync;
     private readonly CancellationTokenSource _cts = new();
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(5) };
+    private readonly HttpClient _saveReplayHttp = new() { Timeout = TimeSpan.FromSeconds(25) };
     private readonly string _appDataDir;
     private readonly string _desktopPrefsPath;
     private readonly string _controllerLogPath;
@@ -483,8 +484,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         string? initialLocalGame = SupportedGameDetector.DetectRunningProcess(forceFresh: true);
         var initialSnap = _telemetry.LatestSnapshot;
         bool initialGameRunning = !string.IsNullOrEmpty(initialLocalGame)
-            || !string.IsNullOrEmpty(initialSnap.ActiveProcess)
-            || initialSnap.Rtss != null;
+            || !string.IsNullOrEmpty(initialSnap.ActiveProcess);
         if (forceShowWidget)
         {
             _monitorWidget.ShowWidget(forceOverrideInGame: true);
@@ -968,14 +968,38 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         try
         {
             using var content = new StringContent("{\"reason\":\"hotkey_f8\"}", Encoding.UTF8, "application/json");
-            var resp = await _http.PostAsync($"{BaseUrl}/api/capture/save-replay", content);
+            using var resp = await _saveReplayHttp.PostAsync($"{BaseUrl}/api/capture/save-replay", content);
             // On success, the controller emits structured clip_saved feedback honoring user chime/toast toggles.
             // Only emit a direct fallback warning if the request failed!
             if (!resp.IsSuccessStatusCode)
             {
+                string errMsg = "OBS Replay Buffer not running — open Capture & Setup.";
+                try
+                {
+                    string body = await resp.Content.ReadAsStringAsync();
+                    if (!string.IsNullOrWhiteSpace(body))
+                    {
+                        using var doc = JsonDocument.Parse(body);
+                        if (doc.RootElement.TryGetProperty("error", out var errProp)
+                            && errProp.ValueKind == JsonValueKind.String
+                            && !string.IsNullOrWhiteSpace(errProp.GetString()))
+                        {
+                            errMsg = errProp.GetString()!;
+                        }
+                    }
+                }
+                catch
+                {
+                    // keep fallback message
+                }
                 QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
-                ShowBalloon("ZeroFrame", "OBS Replay Buffer not running — open Capture & Setup.");
+                ShowBalloon("ZeroFrame", errMsg);
             }
+        }
+        catch (TaskCanceledException)
+        {
+            QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
+            ShowBalloon("ZeroFrame", "Save replay timed out — OBS may still be writing the clip.");
         }
         catch
         {
@@ -1365,6 +1389,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         }
 
         Step("http", () => _http.Dispose());
+        Step("saveReplayHttp", () => _saveReplayHttp.Dispose());
         Step("job", () => _job.Dispose());
         Step("appIcon", () => _appIcon?.Dispose());
         ExitThread();
