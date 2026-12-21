@@ -1409,12 +1409,15 @@ internal sealed class ZeroFrameMonitorWidget : Form
         double curFps = activeRtss?.Fps ?? _snap.ObsFps;
         double curFt = activeRtss?.FrameTimeMs ?? _snap.ObsFrameTimeMs;
         string fpsText = curFps > 0.1 ? $"{curFps:F0}" : "--";
+        string unitText = activeRtss != null ? "FPS" : "OBS";
 
         using var txt = new SolidBrush(ColText);
         using var mut = new SolidBrush(ColMuted);
         g.DrawString(fpsText, _fHero, txt, x + 10, y + 8);
-        g.DrawString("FPS", _fSmall, mut, x + 78, y + 10);
-        g.DrawString($"{curFt:F1} ms  ·  {_snap.SessionClips}s / {_snap.TotalClips} clips", _fSmall, mut, x + 78, y + 28);
+        float compactHeroW = g.MeasureString(fpsText, _fHero).Width;
+        float compactRightX = Math.Max(x + 78, x + 12 + compactHeroW);
+        g.DrawString(unitText, _fSmall, mut, compactRightX, y + 10);
+        g.DrawString($"{curFt:F1} ms  ·  {_snap.SessionClips}s / {_snap.TotalClips} clips", _fSmall, mut, compactRightX, y + 28);
 
         var sparkRect = new Rectangle(x + w - 102, y + 10, 92, 36);
         DrawSparkline(g, sparkRect);
@@ -1466,7 +1469,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
             ? "GAME FPS"
             : usingCachedRtss
                 ? "LAST GAME"
-                : "OBS FPS";
+                : "OBS";
         using (var unitBrush = new SolidBrush(_snap.Rtss != null ? ColGreen : (usingCachedRtss ? ColAmber : ColMuted)))
         {
             g.DrawString(unitTag, _fBold, unitBrush, x + 10 + heroW, y + 11);
@@ -1600,7 +1603,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
         };
         string lagVal = $"{Math.Max(_snap.RenderLagPct, _snap.EncodeLagPct):F2}%";
         Color lagCol = Math.Max(_snap.RenderLagPct, _snap.EncodeLagPct) >= 1.0 ? ColAmber : ColGreen;
-        string obsFpsVal = _snap.ObsFps > 0.1 ? $"{_snap.ObsFps:F0} FPS" : "Auto";
+        string obsFpsVal = _snap.ObsFps > 0.1 ? $"OBS {_snap.ObsFps:F0}" : "Auto";
 
         var (samples, drops, _, logActive) = _perfLogger.GetCompactStats();
         string logVal = drops > 0 ? $"{drops} drops" : (logActive ? $"1Hz ({samples})" : "Armed");

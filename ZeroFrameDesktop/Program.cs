@@ -431,6 +431,17 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         if (!Program.IsCanary)
         {
             _hotkeyWindow = new HotkeyMessageWindow(OnGlobalHotkeyPressed, msg => AppendControllerLog("HOTKEY", msg));
+            if (_hotkeyWindow.FailedHotkeys.Count > 0)
+            {
+                string keys = string.Join(", ", _hotkeyWindow.FailedHotkeys);
+                _pendingArmBalloonActive = false;
+                ShowBalloon(
+                    "ZeroFrame — Hotkey Conflict",
+                    $"Hotkey {keys} is already claimed by another app (OBS/NVIDIA/Discord). Close or rebind the conflicting shortcut.",
+                    ToolTipIcon.Warning,
+                    timeoutMs: 6000
+                );
+            }
         }
 
         // Native WinMM microphone vocal emotion detector (only opens audio device when enabled AND game is active — B12;
@@ -1012,19 +1023,58 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     {
         try
         {
-            using var content = new StringContent("{\"toggle\":true}", Encoding.UTF8, "application/json");
-            var resp = await _http.PostAsync($"{BaseUrl}/api/capture/mode", content);
-            // On success, the controller emits structured recording_started / recording_stopped feedback honoring chime/toast toggles.
+            using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var resp = await _http.PostAsync($"{BaseUrl}/api/capture/record/toggle", content);
+            string body = await resp.Content.ReadAsStringAsync();
             if (!resp.IsSuccessStatusCode)
             {
+                string errMsg = "OBS not connected — cannot toggle recording.";
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(body))
+                    {
+                        using var doc = JsonDocument.Parse(body);
+                        if (doc.RootElement.TryGetProperty("error", out var errProp)
+                            && errProp.ValueKind == JsonValueKind.String
+                            && !string.IsNullOrWhiteSpace(errProp.GetString()))
+                        {
+                            errMsg = errProp.GetString()!;
+                        }
+                    }
+                }
+                catch
+                {
+                    // keep fallback message
+                }
                 QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
-                ShowBalloon("ZeroFrame", "OBS not connected — cannot toggle recording.");
+                _pendingArmBalloonActive = false;
+                ShowBalloon("ZeroFrame", errMsg, ToolTipIcon.Warning);
+                return;
             }
+            bool recordingActive = false;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(body))
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    if (doc.RootElement.TryGetProperty("recordingActive", out var recProp)
+                        && (recProp.ValueKind == JsonValueKind.True || recProp.ValueKind == JsonValueKind.False))
+                    {
+                        recordingActive = recProp.GetBoolean();
+                    }
+                }
+            }
+            catch
+            {
+                // keep default
+            }
+            ShowBalloon("ZeroFrame", recordingActive ? "Recording started" : "Recording stopped");
         }
-        catch
+        catch (Exception ex)
         {
             QueueAlertDesktopActions.PlayLocalChimeAsync(false, "warning");
-            ShowBalloon("ZeroFrame", "Could not reach capture controller.");
+            _pendingArmBalloonActive = false;
+            ShowBalloon("ZeroFrame", $"Could not reach capture controller: {ex.Message}", ToolTipIcon.Warning);
         }
     }
 
@@ -2639,6 +2689,7 @@ internal sealed class HotkeyMessageWindow : NativeWindow, IDisposable
     private const uint VkF10 = 0x79;
 
     private readonly Action<int> _callback;
+    public List<string> FailedHotkeys { get; } = new();
 
     public HotkeyMessageWindow(Action<int> callback, Action<string>? onConflictLog = null)
     {
@@ -2648,7 +2699,8 @@ internal sealed class HotkeyMessageWindow : NativeWindow, IDisposable
         {
             if (!NativeMethods.RegisterHotKey(Handle, id, ModNoRepeat, vk))
             {
-                onConflictLog?.Invoke($"Global hotkey {label} could not be registered (already claimed by another app).");
+                FailedHotkeys.Add(label);
+                onConflictLog?.Invoke($"Global hotkey {label} could not be registered (already claimed by another app such as OBS/NVIDIA/Discord).");
             }
         }
     }
