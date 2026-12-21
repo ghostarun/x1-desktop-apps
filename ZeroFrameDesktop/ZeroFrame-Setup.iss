@@ -4,7 +4,7 @@
 ; Clean uninstaller strictly preserves clips & SQLite DB in %LOCALAPPDATA%\ZeroFrame and Videos\ZeroFrame.
 
 #ifndef AppVersion
-  #define AppVersion "8.7.0"
+  #define AppVersion "8.9.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\release\ZeroFrame-Stage"
