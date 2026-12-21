@@ -1674,6 +1674,11 @@ internal sealed class ZeroFrameStudioForm : Form
     private readonly Icon _bigIcon;
     private bool _webViewInitialized;
     private bool _loadedLiveApp;
+    private CoreWebView2? _fullScreenCore;
+    private FormBorderStyle _preFullScreenBorderStyle = FormBorderStyle.Sizable;
+    private FormWindowState _preFullScreenWindowState = FormWindowState.Normal;
+    private Rectangle _preFullScreenBounds;
+    private bool _isWebViewFullScreen;
 
     // ---- True Zero-Frame Gaming Mode: auto-hide to tray + suspend WebView2 when a game takes focus ----
     // Polls GetForegroundWindow every 1.5s ONLY while this window is visible (timer stops on Hide → 0 overhead in tray).
@@ -1743,6 +1748,11 @@ internal sealed class ZeroFrameStudioForm : Form
         };
         FormClosed += (_, _) =>
         {
+            if (_fullScreenCore != null)
+            {
+                try { _fullScreenCore.ContainsFullScreenElementChanged -= OnWebViewFullScreenChanged; } catch { }
+                _fullScreenCore = null;
+            }
             _gameFocusTimer.Stop();
             _gameFocusTimer.Dispose();
             _formCts.Cancel();
@@ -1976,6 +1986,9 @@ internal sealed class ZeroFrameStudioForm : Form
             _webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
 
+            _fullScreenCore = _webView.CoreWebView2;
+            _fullScreenCore.ContainsFullScreenElementChanged += OnWebViewFullScreenChanged;
+
             var allowedUri = new Uri(_url);
             _webView.CoreWebView2.NavigationStarting += (_, e) =>
             {
@@ -2045,6 +2058,63 @@ internal sealed class ZeroFrameStudioForm : Form
             catch
             {
                 // never let the fallback prompt itself crash the host
+            }
+        }
+    }
+
+    private void OnWebViewFullScreenChanged(object? sender, object e)
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(() => OnWebViewFullScreenChanged(sender, e)); } catch { }
+            return;
+        }
+        var core = _webView.CoreWebView2;
+        if (IsDisposed || core == null) return;
+        ApplyWebViewFullScreen(core.ContainsFullScreenElement);
+    }
+
+    private void ApplyWebViewFullScreen(bool enterFullScreen)
+    {
+        if (enterFullScreen)
+        {
+            if (!_isWebViewFullScreen)
+            {
+                _preFullScreenBorderStyle = FormBorderStyle;
+                _preFullScreenWindowState = WindowState;
+                _preFullScreenBounds = Bounds;
+            }
+
+            FormBorderStyle = FormBorderStyle.None;
+            if (WindowState == FormWindowState.Maximized)
+            {
+                // Standard WinForms quirk: cycle Normal -> Maximized after removing the border so it covers the taskbar cleanly.
+                WindowState = FormWindowState.Normal;
+            }
+            WindowState = FormWindowState.Maximized;
+            _isWebViewFullScreen = true;
+        }
+        else if (_isWebViewFullScreen)
+        {
+            _isWebViewFullScreen = false;
+            FormBorderStyle = _preFullScreenBorderStyle;
+            if (_preFullScreenWindowState == FormWindowState.Normal)
+            {
+                WindowState = FormWindowState.Normal;
+                if (!_preFullScreenBounds.IsEmpty)
+                {
+                    Bounds = _preFullScreenBounds;
+                }
+            }
+            else if (_preFullScreenWindowState == FormWindowState.Maximized && WindowState == FormWindowState.Maximized)
+            {
+                WindowState = FormWindowState.Normal;
+                WindowState = FormWindowState.Maximized;
+            }
+            else
+            {
+                WindowState = _preFullScreenWindowState;
             }
         }
     }

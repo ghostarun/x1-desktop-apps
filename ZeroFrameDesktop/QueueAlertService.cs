@@ -38,8 +38,11 @@ internal static class QueueAlertDesktopActions
     private const int SvsFlagsAsync = 1;
     private const int SvsfPurgeBeforeSpeak = 2;
 
-    private static readonly object _sapiLock = new();
-    private static object? _sapiVoice;
+    private readonly record struct SpeechRequest(string Phrase, string? FallbackChimeStyle);
+
+    private static readonly object _speechQueueLock = new();
+    private static readonly Queue<SpeechRequest> _speechQueue = new();
+    private static Thread? _speechWorker;
     private static bool _sapiUnavailable;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -82,48 +85,129 @@ internal static class QueueAlertDesktopActions
 
     public static void SpeakAsync(string phrase)
     {
+        EnqueueSpeech(phrase, InferFallbackChimeStyle(phrase));
+    }
+
+    private static string? InferFallbackChimeStyle(string phrase)
+    {
+        string normalized = phrase.Trim().ToLowerInvariant();
+        if (normalized == "recording started") return "rec_start";
+        if (normalized == "recording ended") return "rec_stop";
+        return null;
+    }
+
+    private static void EnqueueSpeech(string phrase, string? fallbackChimeStyle)
+    {
         if (string.IsNullOrWhiteSpace(phrase)) return;
-        _ = Task.Run(() =>
+        lock (_speechQueueLock)
+        {
+            // Drain older queued phrases so rapid toggles speak only the latest cue cleanly.
+            _speechQueue.Clear();
+            _speechQueue.Enqueue(new SpeechRequest(phrase, fallbackChimeStyle));
+            if (_speechWorker is not { IsAlive: true })
+            {
+                var worker = new Thread(RunSpeechWorker)
+                {
+                    IsBackground = true,
+                    Name = "ZeroFrameSapiSpeech"
+                };
+                worker.SetApartmentState(ApartmentState.STA);
+                _speechWorker = worker;
+                worker.Start();
+            }
+            Monitor.Pulse(_speechQueueLock);
+        }
+    }
+
+    private static void RunSpeechWorker()
+    {
+        // Owned exclusively by this STA thread — never touched from ThreadPool/MTA threads.
+        object? sapiVoice = null;
+        while (true)
+        {
+            SpeechRequest request;
+            lock (_speechQueueLock)
+            {
+                while (_speechQueue.Count == 0)
+                {
+                    Monitor.Wait(_speechQueueLock);
+                }
+                request = _speechQueue.Dequeue();
+                while (_speechQueue.Count > 0)
+                {
+                    request = _speechQueue.Dequeue();
+                }
+            }
+
+            if (!TrySpeakOnStaThread(ref sapiVoice, request.Phrase) && !string.IsNullOrEmpty(request.FallbackChimeStyle))
+            {
+                PlayLocalChimeAsync(urgent: false, chimeStyle: request.FallbackChimeStyle);
+            }
+        }
+    }
+
+    private static bool TrySpeakOnStaThread(ref object? sapiVoice, string phrase)
+    {
+        if (_sapiUnavailable) return false;
+
+        for (int attempt = 0; attempt < 2; attempt++)
         {
             try
             {
-                lock (_sapiLock)
+                if (sapiVoice == null)
                 {
-                    if (_sapiUnavailable) return;
-                    if (_sapiVoice == null)
+                    var sapiType = Type.GetTypeFromProgID("SAPI.SpVoice");
+                    if (sapiType == null)
                     {
-                        var sapiType = Type.GetTypeFromProgID("SAPI.SpVoice");
-                        if (sapiType == null)
-                        {
-                            _sapiUnavailable = true;
-                            return;
-                        }
-                        _sapiVoice = Activator.CreateInstance(sapiType);
-                        if (_sapiVoice == null)
-                        {
-                            _sapiUnavailable = true;
-                            return;
-                        }
-                        sapiType.InvokeMember("Rate", BindingFlags.SetProperty, null, _sapiVoice, new object[] { 1 });
-                        sapiType.InvokeMember("Volume", BindingFlags.SetProperty, null, _sapiVoice, new object[] { 85 });
+                        _sapiUnavailable = true;
+                        return false;
                     }
-                    _sapiVoice.GetType().InvokeMember(
-                        "Speak",
-                        BindingFlags.InvokeMethod,
-                        null,
-                        _sapiVoice,
-                        new object[] { phrase, SvsFlagsAsync | SvsfPurgeBeforeSpeak }
-                    );
+                    sapiVoice = Activator.CreateInstance(sapiType);
+                    if (sapiVoice == null)
+                    {
+                        _sapiUnavailable = true;
+                        return false;
+                    }
+                    sapiType.InvokeMember("Rate", BindingFlags.SetProperty, null, sapiVoice, new object[] { 1 });
+                    sapiType.InvokeMember("Volume", BindingFlags.SetProperty, null, sapiVoice, new object[] { 85 });
                 }
+
+                sapiVoice.GetType().InvokeMember(
+                    "Speak",
+                    BindingFlags.InvokeMethod,
+                    null,
+                    sapiVoice,
+                    new object[] { phrase, SvsFlagsAsync | SvsfPurgeBeforeSpeak }
+                );
+                return true;
             }
             catch
             {
-                lock (_sapiLock)
-                {
-                    _sapiVoice = null;
-                }
+                ReleaseSapiVoice(ref sapiVoice);
             }
-        });
+        }
+
+        return false;
+    }
+
+    private static void ReleaseSapiVoice(ref object? sapiVoice)
+    {
+        if (sapiVoice == null) return;
+        try
+        {
+            if (Marshal.IsComObject(sapiVoice))
+            {
+                Marshal.FinalReleaseComObject(sapiVoice);
+            }
+        }
+        catch
+        {
+            // ignore cleanup failure on faulted COM proxy
+        }
+        finally
+        {
+            sapiVoice = null;
+        }
     }
 
     public static void PlayCaptureFeedbackAsync(
@@ -146,12 +230,12 @@ internal static class QueueAlertDesktopActions
         {
             if (isRecStart)
             {
-                SpeakAsync("Recording started");
+                EnqueueSpeech("Recording started", "rec_start");
                 return;
             }
             if (isRecStop)
             {
-                SpeakAsync("Recording ended");
+                EnqueueSpeech("Recording ended", "rec_stop");
                 return;
             }
         }
