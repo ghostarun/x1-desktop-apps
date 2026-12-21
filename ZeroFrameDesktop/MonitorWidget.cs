@@ -128,6 +128,8 @@ internal sealed class WidgetTelemetrySnapshot
     public bool NotRecordingAlertActive { get; set; }
     /// <summary>"controller_offline" | "obs_offline" | "not_armed" when NotRecordingAlertActive is true.</summary>
     public string? NotRecordingAlertKind { get; set; }
+    /// <summary>True when Studio Diagnostic Watch is armed/recording (temporarily forces PerfLogger & RTSS on without overwriting prefs).</summary>
+    public bool DiagnosticWatchActive { get; set; }
 }
 
 /// <summary>
@@ -1803,13 +1805,16 @@ internal sealed class ZeroFrameMonitorWidget : Form
         bool cam = _snap.WebcamEnabled;
         DrawAlertTogglePill(g, new Rectangle(x, row2, pillW, pillH), cam ? "● Cam ON" : "○ Cam OFF", "toggle_cam", cam, ColGreen);
 
-        string fpsLabel = _prefs.TelemetryMode switch
-        {
-            "zero_impact" => "FPS Log: Off",
-            "live_metrics" => "FPS Log: Live",
-            _ => "FPS Log: Save"
-        };
-        DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, row2, pillW, pillH), fpsLabel, "cycle_fps", !IsZeroImpact(), ColBlue);
+        bool watchOverride = _snap.DiagnosticWatchActive && _prefs.TelemetryMode != "monitor_and_store";
+        string fpsLabel = watchOverride
+            ? "FPS Log: Watch"
+            : _prefs.TelemetryMode switch
+            {
+                "zero_impact" => "FPS Log: Off",
+                "live_metrics" => "FPS Log: Live",
+                _ => "FPS Log: Save"
+            };
+        DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, row2, pillW, pillH), fpsLabel, "cycle_fps", !IsZeroImpact() || _snap.DiagnosticWatchActive, ColBlue);
     }
 
     private void DrawQuickActionsModule(Graphics g, int x, int y, int w)

@@ -348,6 +348,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     /// <summary>Force the next poll to re-read ultra/webcam state (after a control click).</summary>
     public void InvalidateControlState() => Interlocked.Exchange(ref _lastAuxTickMs, -100000);
     private volatile string _telemetryMode = "monitor_and_store";
+    private volatile bool _diagnosticWatchActive;
     private volatile bool _notRecordingAlertEnabled = true;
     private DateTime? _supportedGameSinceUtc;
     private DateTime? _unarmedSinceUtc;
@@ -362,6 +363,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     public event Action<WidgetTelemetrySnapshot, string>? NotRecordingWarningTriggered;
 
     public string TelemetryMode => _telemetryMode;
+    public bool DiagnosticWatchActive => _diagnosticWatchActive;
     public string BaseUrl => _baseUrl;
 
     public void SetNotRecordingAlertEnabled(bool enabled)
@@ -378,7 +380,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             _ => "monitor_and_store"
         };
         _telemetryMode = normalized;
-        _perfLogger.SetEnabled(normalized == "monitor_and_store");
+        _perfLogger.SetEnabled(normalized == "monitor_and_store" || _diagnosticWatchActive);
     }
 
     public ZeroFrameTelemetryService(
@@ -438,9 +440,10 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             bool supportedGameUnarmed = !string.IsNullOrEmpty(snap.ActiveProcess)
                 && SupportedGameDetector.IsSupportedProcess(snap.ActiveProcess)
                 && (!snap.ControllerOnline || !snap.ObsConnected || (!snap.RecordingActive && !snap.ReplayBufferActive));
+            bool effectiveZeroImpact = !_diagnosticWatchActive && _telemetryMode == "zero_impact";
             int delayMs = inQueueOrAlert || supportedGameUnarmed
                 ? 2000
-                : (_telemetryMode == "zero_impact" ? 8000 : (gameRunning ? 5000 : 2000));
+                : (effectiveZeroImpact ? 8000 : (gameRunning ? 5000 : 2000));
             try
             {
                 await Task.Delay(delayMs, _cts.Token);
@@ -455,8 +458,9 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     public async Task<bool> PollOnceAsync(CancellationToken ct = default)
     {
         string mode = _telemetryMode;
-        bool readRtss = mode != "zero_impact";
-        bool storeMetrics = mode == "monitor_and_store";
+        string effectiveMode = _diagnosticWatchActive ? "monitor_and_store" : mode;
+        bool readRtss = effectiveMode != "zero_impact";
+        bool storeMetrics = effectiveMode == "monitor_and_store";
 
         var rtss = readRtss ? _rtssReader.TryReadActiveGame() : null;
         bool rtssRunning = readRtss && (rtss != null || _rtssReader.IsConnected);
@@ -468,6 +472,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             next.ControllerOnline = true;
+            next.DiagnosticWatchActive = GetBool(root, "diagnosticWatchActive", false);
 
             if (root.TryGetProperty("backend", out var b) && b.ValueKind == JsonValueKind.Object)
             {
@@ -627,6 +632,31 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         catch
         {
             next.ControllerOnline = false;
+        }
+
+        // Temporary automatic override: while Studio Diagnostic Watch is armed/recording,
+        // force PerfLogger & RTSS telemetry ON without overwriting _telemetryMode or widget-prefs.json.
+        // As soon as diagnosticWatchActive transitions back to false (or controller goes offline),
+        // immediately restore the user's configured mode and polling cadence.
+        bool watchActive = next.DiagnosticWatchActive;
+        _diagnosticWatchActive = watchActive;
+        _perfLogger.SetEnabled(watchActive || _telemetryMode == "monitor_and_store");
+
+        effectiveMode = watchActive ? "monitor_and_store" : _telemetryMode;
+        bool prevReadRtss = readRtss;
+        readRtss = effectiveMode != "zero_impact";
+        storeMetrics = effectiveMode == "monitor_and_store";
+        if (readRtss && !prevReadRtss)
+        {
+            rtss = _rtssReader.TryReadActiveGame();
+            rtssRunning = rtss != null || _rtssReader.IsConnected;
+            next.Rtss = rtss;
+        }
+        else if (!readRtss && prevReadRtss)
+        {
+            rtss = null;
+            rtssRunning = false;
+            next.Rtss = null;
         }
 
         if (next.ControllerOnline && _controlStateWanted)
