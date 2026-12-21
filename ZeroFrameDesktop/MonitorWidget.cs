@@ -147,6 +147,8 @@ internal sealed class ZeroFrameMonitorWidget : Form
     private const uint SwpShowWindow = 0x0040;
     private const uint SwpNoMove = 0x0002;
     private const uint SwpNoSize = 0x0001;
+    private const int SwHide = 0;
+    private const int SwShowNoActivate = 4;
 
     [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(
@@ -157,6 +159,10 @@ internal sealed class ZeroFrameMonitorWidget : Form
         int cx,
         int cy,
         uint uFlags);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
@@ -403,8 +409,16 @@ internal sealed class ZeroFrameMonitorWidget : Form
             }
             if (wasHidden)
             {
-                Show();
-                _isWidgetVisible = Visible;
+                if (!Visible)
+                {
+                    Show();
+                }
+                // Guarantee Win32 visibility even if WinForms Visible state desynced from IsWindowVisible(Handle),
+                // strictly without activation or focus steal (SW_SHOWNOACTIVATE + SWP_NOACTIVATE).
+                if (!IsWindowVisible(Handle))
+                {
+                    ShowWindow(Handle, SwShowNoActivate);
+                }
             }
             // Assert Win32 visibility & Z-order strictly with SWP_NOACTIVATE on hidden->visible transition or active preview
             // (zero focus steal, zero alt-tab, zero per-tick Z-order churn!)
@@ -413,17 +427,25 @@ internal sealed class ZeroFrameMonitorWidget : Form
                 SetWindowPos(
                     Handle,
                     safeForTopMost ? HwndTopMost : HwndNoTopMost,
-                    Left,
-                    Top,
-                    Width,
-                    Height,
-                    SwpNoActivate | SwpShowWindow);
+                    0,
+                    0,
+                    0,
+                    0,
+                    SwpNoMove | SwpNoSize | SwpNoActivate | SwpShowWindow);
             }
-            if (wasHidden) Invalidate();
+            if (wasHidden)
+            {
+                _isWidgetVisible = IsHandleCreated && IsWindowVisible(Handle);
+                Invalidate();
+            }
         }
-        else if (Visible)
+        else if (Visible || (IsHandleCreated && IsWindowVisible(Handle)))
         {
             Hide();
+            if (IsHandleCreated && IsWindowVisible(Handle))
+            {
+                ShowWindow(Handle, SwHide);
+            }
             _isWidgetVisible = false;
         }
     }
@@ -573,10 +595,15 @@ internal sealed class ZeroFrameMonitorWidget : Form
         _prefs.Visible = false;
         _prefs.Save(_prefsPath);
         _prefsLastWriteUtc = File.Exists(_prefsPath) ? File.GetLastWriteTimeUtc(_prefsPath) : DateTime.UtcNow;
-        if (Visible)
+        if (Visible || (IsHandleCreated && IsWindowVisible(Handle)))
         {
             Hide();
+            if (IsHandleCreated && IsWindowVisible(Handle))
+            {
+                ShowWindow(Handle, SwHide);
+            }
         }
+        _isWidgetVisible = false;
     }
 
     public void MoveToNextMonitor()
@@ -904,7 +931,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
                 {
                     if (IsDisposed) return;
                     if (prefsChanged) ReloadPreferencesFromDisk(gameRunning);
-                    bool wasVisible = Visible;
+                    bool wasVisible = Visible && IsWindowVisible(Handle);
                     SyncVisibilityForGameState(gameRunning);
                     if (Visible)
                     {

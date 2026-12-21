@@ -329,7 +329,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     private readonly ZeroFramePerfLogger _perfLogger;
     private readonly GameBoostService _gameBoost;
     private readonly Func<int?> _getControllerPid;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromMilliseconds(1200) };
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromMilliseconds(2500) };
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loopTask;
     private readonly object _lock = new();
@@ -356,6 +356,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     private int _lastQueueAlertSeq;
     private DateTime? _recStartedUtc;
     private bool _wasRecording;
+    private int _consecutivePollFailures;
     private bool _disposed;
 
     public event Action<WidgetTelemetrySnapshot, bool>? SnapshotUpdated;
@@ -422,13 +423,13 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             {
                 gameRunning = await PollOnceAsync(_cts.Token);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
             {
                 break;
             }
             catch
             {
-                // Never crash telemetry loop
+                // Never crash telemetry loop (including transient HttpClient.Timeout TaskCanceledException)
             }
 
             // Fast 2s cadence while in queue/menu, during an active inactivity countdown,
@@ -625,13 +626,23 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
         catch
         {
+            // Includes HttpClient.Timeout (TaskCanceledException) while Node is booting or busy.
             next.ControllerOnline = false;
+        }
+
+        if (next.ControllerOnline)
+        {
+            _consecutivePollFailures = 0;
+        }
+        else
+        {
+            _consecutivePollFailures++;
         }
 
         // Temporary automatic override: while Studio Diagnostic Watch is armed/recording,
@@ -671,7 +682,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                     if (sDoc.RootElement.TryGetProperty("settings", out var sObj) && sObj.ValueKind == JsonValueKind.Object)
                         _auxUltra = GetBool(sObj, "maxFpsSuspendOcrInMatch");
                 }
-                catch (OperationCanceledException) { throw; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch { }
                 try
                 {
@@ -682,7 +693,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                         _auxWebcamDevice = GetNullableStr(wObj, "deviceName");
                     }
                 }
-                catch (OperationCanceledException) { throw; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch { }
             }
         }
@@ -797,7 +808,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             PersistCompletedFpsSession(next, completedHistory, completedDurSec);
         }
 
-        if (storeMetrics)
+        if (storeMetrics && (next.ControllerOnline || _consecutivePollFailures >= 2))
         {
             _perfLogger.UpdateExternalState(
                 next.ObsConnected,
