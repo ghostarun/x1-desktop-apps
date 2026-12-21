@@ -88,6 +88,20 @@ internal sealed class ZeroFramePerfLogger : IDisposable
     private ulong _prevIdle, _prevKernel, _prevUser;
     private bool _hasPrevSysTimes;
 
+    // Dynamic NVML GPU utilization sensor (zero subprocesses; null on non-NVIDIA / failure)
+    private readonly object _nvmlLock = new();
+    private bool _nvmlInitAttempted;
+    private bool _nvmlInitialized;
+    private IntPtr _nvmlLibrary;
+    private IntPtr _nvmlDevice;
+    private NvmlDeviceGetUtilizationRatesDelegate? _nvmlGetUtil;
+    private NvmlShutdownDelegate? _nvmlShutdown;
+
+    // Native per-logical-core CPU tracking (ntdll NtQuerySystemInformation class 8; works on AMD/Intel)
+    private SystemProcessorPerformanceInformation[]? _prevCoreInfo;
+    private int _prevCoreCount;
+    private int _coreQueryCapacity;
+
     // Foreground focus transition tracker (0% CPU)
     private bool _wasGameForeground;
     private string? _lastForegroundGame;
@@ -199,6 +213,7 @@ internal sealed class ZeroFramePerfLogger : IDisposable
         var rtss = _rtssReader.TryReadActiveGame();
         RtssReading? activeReading = rtss;
         double sysCpu = SampleSystemCpuPct();
+        double? busiestCore = SampleBusiestCorePct();
         double ramPct = SampleRamUsedPct();
 
         string? activeGame;
@@ -389,6 +404,8 @@ internal sealed class ZeroFramePerfLogger : IDisposable
             while (_preDropRing.Count > 6) _preDropRing.Dequeue();
         }
 
+        double? gpuUtil = SampleGpuUtilPct();
+
         string line = JsonSerializer.Serialize(new
         {
             t = tsIso,
@@ -400,6 +417,8 @@ internal sealed class ZeroFramePerfLogger : IDisposable
             rec = recOn,
             lagPct = Math.Round(obsRenderLag, 4),
             cpu = Math.Round(sysCpu, 1),
+            core = busiestCore,
+            gpu = gpuUtil,
             ram = Math.Round(ramPct, 1),
             drop = isDrop,
             top = dropCulprits,
@@ -599,6 +618,190 @@ internal sealed class ZeroFramePerfLogger : IDisposable
         return Math.Clamp((double)(total - dIdle) / total * 100.0, 0, 100);
     }
 
+    private double? SampleGpuUtilPct()
+    {
+        lock (_nvmlLock)
+        {
+            if (_disposed) return null;
+            try
+            {
+                EnsureNvmlInitializedLocked();
+                if (!_nvmlInitialized || _nvmlGetUtil == null || _nvmlDevice == IntPtr.Zero) return null;
+                int rc = _nvmlGetUtil(_nvmlDevice, out var util);
+                if (rc != 0 || util.Gpu > 100) return null;
+                return Math.Round((double)util.Gpu, 1);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    private void EnsureNvmlInitializedLocked()
+    {
+        if (_nvmlInitAttempted) return;
+        _nvmlInitAttempted = true;
+
+        IntPtr lib = IntPtr.Zero;
+        bool initialized = false;
+        NvmlShutdownDelegate? shutdownFn = null;
+        try
+        {
+            if (!NativeLibrary.TryLoad("nvml.dll", out lib))
+            {
+                string nvsmiPath = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    "NVIDIA Corporation",
+                    "NVSMI",
+                    "nvml.dll");
+                if (!NativeLibrary.TryLoad(nvsmiPath, out lib))
+                {
+                    lib = IntPtr.Zero;
+                    return;
+                }
+            }
+
+            if (!NativeLibrary.TryGetExport(lib, "nvmlInit_v2", out IntPtr initPtr) ||
+                !NativeLibrary.TryGetExport(lib, "nvmlDeviceGetHandleByIndex_v2", out IntPtr handlePtr) ||
+                !NativeLibrary.TryGetExport(lib, "nvmlDeviceGetUtilizationRates", out IntPtr utilPtr) ||
+                !NativeLibrary.TryGetExport(lib, "nvmlShutdown", out IntPtr shutdownPtr))
+            {
+                NativeLibrary.Free(lib);
+                lib = IntPtr.Zero;
+                return;
+            }
+
+            var initFn = Marshal.GetDelegateForFunctionPointer<NvmlInitDelegate>(initPtr);
+            var getHandleFn = Marshal.GetDelegateForFunctionPointer<NvmlDeviceGetHandleByIndexDelegate>(handlePtr);
+            var getUtilFn = Marshal.GetDelegateForFunctionPointer<NvmlDeviceGetUtilizationRatesDelegate>(utilPtr);
+            shutdownFn = Marshal.GetDelegateForFunctionPointer<NvmlShutdownDelegate>(shutdownPtr);
+
+            if (initFn() != 0)
+            {
+                NativeLibrary.Free(lib);
+                lib = IntPtr.Zero;
+                return;
+            }
+            initialized = true;
+
+            if (getHandleFn(0, out IntPtr device) != 0 || device == IntPtr.Zero)
+            {
+                try { shutdownFn(); } catch { }
+                NativeLibrary.Free(lib);
+                lib = IntPtr.Zero;
+                return;
+            }
+
+            _nvmlLibrary = lib;
+            _nvmlDevice = device;
+            _nvmlGetUtil = getUtilFn;
+            _nvmlShutdown = shutdownFn;
+            _nvmlInitialized = true;
+        }
+        catch
+        {
+            if (initialized && shutdownFn != null)
+            {
+                try { shutdownFn(); } catch { }
+            }
+            if (lib != IntPtr.Zero)
+            {
+                try { NativeLibrary.Free(lib); } catch { }
+            }
+            _nvmlInitialized = false;
+            _nvmlLibrary = IntPtr.Zero;
+            _nvmlDevice = IntPtr.Zero;
+            _nvmlGetUtil = null;
+            _nvmlShutdown = null;
+        }
+    }
+
+    private void ShutdownNvml()
+    {
+        lock (_nvmlLock)
+        {
+            _nvmlInitAttempted = true;
+            if (_nvmlInitialized && _nvmlShutdown != null)
+            {
+                try { _nvmlShutdown(); } catch { }
+            }
+            if (_nvmlLibrary != IntPtr.Zero)
+            {
+                try { NativeLibrary.Free(_nvmlLibrary); } catch { }
+            }
+            _nvmlInitialized = false;
+            _nvmlLibrary = IntPtr.Zero;
+            _nvmlDevice = IntPtr.Zero;
+            _nvmlGetUtil = null;
+            _nvmlShutdown = null;
+        }
+    }
+
+    private double? SampleBusiestCorePct()
+    {
+        try
+        {
+            int structSize = Marshal.SizeOf<SystemProcessorPerformanceInformation>();
+            if (_coreQueryCapacity < _cpuCount) _coreQueryCapacity = _cpuCount;
+
+            var current = new SystemProcessorPerformanceInformation[_coreQueryCapacity];
+            int status = NtQuerySystemInformation(
+                SystemProcessorPerformanceInformationClass,
+                current,
+                current.Length * structSize,
+                out int returnLength);
+
+            if (status == StatusInfoLengthMismatch && returnLength > 0)
+            {
+                int needed = Math.Max(current.Length * 2, (returnLength + structSize - 1) / structSize);
+                _coreQueryCapacity = needed;
+                current = new SystemProcessorPerformanceInformation[_coreQueryCapacity];
+                status = NtQuerySystemInformation(
+                    SystemProcessorPerformanceInformationClass,
+                    current,
+                    current.Length * structSize,
+                    out returnLength);
+            }
+
+            if (status != 0 || returnLength < structSize) return null;
+            int count = Math.Min(current.Length, returnLength / structSize);
+            if (count <= 0) return null;
+
+            if (_prevCoreInfo == null || _prevCoreCount != count)
+            {
+                _prevCoreInfo = current;
+                _prevCoreCount = count;
+                return null;
+            }
+
+            double maxBusy = -1.0;
+            for (int i = 0; i < count; i++)
+            {
+                long dIdleL = current[i].IdleTime - _prevCoreInfo[i].IdleTime;
+                long dKernelL = current[i].KernelTime - _prevCoreInfo[i].KernelTime;
+                long dUserL = current[i].UserTime - _prevCoreInfo[i].UserTime;
+                if (dIdleL < 0 || dKernelL < 0 || dUserL < 0) continue;
+
+                ulong dIdle = (ulong)dIdleL;
+                ulong total = (ulong)dKernelL + (ulong)dUserL;
+                if (total == 0) continue;
+
+                double busy = total >= dIdle ? (double)(total - dIdle) : 0.0;
+                double pct = Math.Clamp(busy / total * 100.0, 0.0, 100.0);
+                if (pct > maxBusy) maxBusy = pct;
+            }
+
+            _prevCoreInfo = current;
+            _prevCoreCount = count;
+            return maxBusy < 0.0 ? null : Math.Round(maxBusy, 1);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static double SampleRamUsedPct()
     {
         var mem = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
@@ -629,6 +832,46 @@ internal sealed class ZeroFramePerfLogger : IDisposable
         public ulong ullAvailExtendedVirtual;
     }
 
+    private const int SystemProcessorPerformanceInformationClass = 8;
+    private const int StatusInfoLengthMismatch = unchecked((int)0xC0000004);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NvmlUtilization
+    {
+        public uint Gpu;
+        public uint Memory;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int NvmlInitDelegate();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int NvmlShutdownDelegate();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int NvmlDeviceGetHandleByIndexDelegate(uint index, out IntPtr device);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int NvmlDeviceGetUtilizationRatesDelegate(IntPtr device, out NvmlUtilization utilization);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SystemProcessorPerformanceInformation
+    {
+        public long IdleTime;
+        public long KernelTime;
+        public long UserTime;
+        public long DpcTime;
+        public long InterruptTime;
+        public uint InterruptCount;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQuerySystemInformation(
+        int systemInformationClass,
+        [Out] SystemProcessorPerformanceInformation[] systemInformation,
+        int systemInformationLength,
+        out int returnLength);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetSystemTimes(out FILETIME idleTime, out FILETIME kernelTime, out FILETIME userTime);
 
@@ -651,6 +894,7 @@ internal sealed class ZeroFramePerfLogger : IDisposable
         _cts.Cancel();
         try { _workerThread.Join(1200); } catch { }
         FlushBufferSync();
+        ShutdownNvml();
         _cts.Dispose();
     }
 }

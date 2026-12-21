@@ -131,6 +131,7 @@ internal sealed class WidgetTelemetrySnapshot
     /// <summary>"ultra_light_0fps" | "balanced" | "high" | "compact" | "low"</summary>
     public string QualityPreset { get; set; } = "ultra_light_0fps";
     public bool WebcamEnabled { get; set; }
+    public bool WebcamActuallyActive { get; set; }
     public string? WebcamDevice { get; set; }
     /// <summary>True when a supported game has been active > 12s while controller/OBS is offline or neither REC nor Replay is active.</summary>
     public bool NotRecordingAlertActive { get; set; }
@@ -222,6 +223,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
     private string? _hoveredAction;
     private readonly bool _rtssInstalled = File.Exists(RtssExePath);
     private bool _rtssRunning;
+    private volatile bool _camTogglePending;
     private static readonly HttpClient WidgetHttp = new() { Timeout = TimeSpan.FromSeconds(3) };
 
     // Reusable GDI fonts (disposed cleanly on FormClosed)
@@ -1815,10 +1817,45 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
     private Task ToggleWebcamAsync()
     {
+        if (_camTogglePending) return Task.CompletedTask;
         bool next = !_snap.WebcamEnabled;
-        _snap.WebcamEnabled = next;
+        _camTogglePending = true;
         Invalidate();
-        return Task.Run(() => SendControlAsync(HttpMethod.Post, "/api/capture/av/webcam", $"{{\"enabled\":{(next ? "true" : "false")}}}"));
+        return Task.Run(async () =>
+        {
+            try
+            {
+                await SendControlAsync(HttpMethod.Post, "/api/capture/av/webcam", $"{{\"enabled\":{(next ? "true" : "false")}}}").ConfigureAwait(false);
+                _telemetry.ForceRefreshSlowPoll();
+                await _telemetry.PollOnceAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // Keep widget responsive; next telemetry poll reconciles state
+            }
+            finally
+            {
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    try
+                    {
+                        BeginInvoke(() =>
+                        {
+                            _camTogglePending = false;
+                            if (!IsDisposed && Visible) Invalidate();
+                        });
+                    }
+                    catch
+                    {
+                        _camTogglePending = false;
+                    }
+                }
+                else
+                {
+                    _camTogglePending = false;
+                }
+            }
+        });
     }
 
     private Task CycleCaptureModeAsync()
@@ -1882,8 +1919,34 @@ internal sealed class ZeroFrameMonitorWidget : Form
             DrawAlertTogglePill(g, new Rectangle(x + pillW + gap, y, pillW, pillH), "Start Rec (F9)", "toggle_rec", true, ColGreen);
         }
 
-        bool cam = _snap.WebcamEnabled;
-        DrawAlertTogglePill(g, new Rectangle(x, row2, pillW, pillH), cam ? "● Cam ON" : "○ Cam OFF", "toggle_cam", cam, ColGreen);
+        string camLabel;
+        bool camActive;
+        Color camInk;
+        if (_camTogglePending)
+        {
+            camLabel = "… Cam";
+            camActive = false;
+            camInk = ColMuted;
+        }
+        else if (_snap.WebcamActuallyActive && _snap.ObsConnected)
+        {
+            camLabel = "● Cam LIVE";
+            camActive = true;
+            camInk = ColGreen;
+        }
+        else if (_snap.WebcamEnabled)
+        {
+            camLabel = "◐ Cam ARMED";
+            camActive = true;
+            camInk = ColAmber;
+        }
+        else
+        {
+            camLabel = "○ Cam OFF";
+            camActive = false;
+            camInk = ColMuted;
+        }
+        DrawAlertTogglePill(g, new Rectangle(x, row2, pillW, pillH), camLabel, "toggle_cam", camActive, camInk);
 
         bool watchOverride = _snap.DiagnosticWatchActive && _prefs.TelemetryMode != "monitor_and_store";
         string fpsLabel = watchOverride

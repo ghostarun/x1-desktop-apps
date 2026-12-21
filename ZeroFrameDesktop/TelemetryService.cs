@@ -534,6 +534,7 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
             next.ControllerOnline = true;
             next.DiagnosticWatchActive = GetBool(root, "diagnosticWatchActive", false);
 
+            bool backendWebcamActuallyActive = false;
             if (root.TryGetProperty("backend", out var b) && b.ValueKind == JsonValueKind.Object)
             {
                 next.ObsConnected = GetBool(b, "connected");
@@ -541,7 +542,9 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                 next.ReplayBufferActive = GetBool(b, "replayBufferActive");
                 next.Mode = GetStr(b, "mode", "full_match");
                 next.Game = GetStr(b, "game", "overwatch2");
+                backendWebcamActuallyActive = GetBool(b, "webcamActuallyActive", false);
             }
+            next.WebcamActuallyActive = GetBool(root, "webcamActuallyActive", backendWebcamActuallyActive);
 
             if (root.TryGetProperty("gameWatcher", out var gw) && gw.ValueKind == JsonValueKind.Object)
             {
@@ -798,6 +801,10 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         next.CaptureMode = next.Mode;
         next.UltraGamingMode = _auxUltra;
         next.WebcamEnabled = _auxWebcamEnabled;
+        if (!next.ControllerOnline || !next.ObsConnected)
+        {
+            next.WebcamActuallyActive = false;
+        }
         next.WebcamDevice = _auxWebcamDevice;
         next.QualityPreset = _cachedQualityPreset;
 
