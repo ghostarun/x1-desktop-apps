@@ -207,6 +207,114 @@ internal sealed class SharedRtssReader : IDisposable
 }
 
 /// <summary>
+/// Lightweight allowlisted detector for supported competitive games.
+/// Used as a startup/offline fallback so 2nd-monitor widget auto-show and the
+/// Not Recording safeguard work immediately even if the game was launched
+/// BEFORE ZeroFrame (while the Node controller is still booting or offline).
+/// </summary>
+internal static class SupportedGameDetector
+{
+    private static readonly (string Stem, string ProcessExe, string DisplayName)[] SupportedGames =
+    {
+        ("Overwatch", "Overwatch.exe", "Overwatch 2"),
+        ("VALORANT-Win64-Shipping", "VALORANT-Win64-Shipping.exe", "VALORANT"),
+        ("Discovery-e", "Discovery-e.exe", "THE FINALS"),
+        ("Discovery-d", "Discovery-d.exe", "THE FINALS"),
+        ("Discovery-Win64-Shipping", "Discovery-Win64-Shipping.exe", "THE FINALS"),
+        ("Discovery", "Discovery.exe", "THE FINALS"),
+        ("Marvel-Win64-Shipping", "Marvel-Win64-Shipping.exe", "Marvel Rivals")
+    };
+
+    private static readonly Dictionary<string, (string ProcessExe, string DisplayName)> ByStem =
+        SupportedGames.ToDictionary(g => g.Stem, g => (g.ProcessExe, g.DisplayName), StringComparer.OrdinalIgnoreCase);
+
+    private static readonly object ScanLock = new();
+    private static long _lastScanTickMs = -10000;
+    private static string? _lastDetectedProcess;
+
+    public static bool IsSupportedProcess(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName)) return false;
+        string stem = Path.GetFileNameWithoutExtension(processName.Trim());
+        return ByStem.ContainsKey(stem);
+    }
+
+    public static string GetDisplayName(string? processName, string? fallbackGameId = null)
+    {
+        if (!string.IsNullOrWhiteSpace(processName))
+        {
+            string stem = Path.GetFileNameWithoutExtension(processName.Trim());
+            if (ByStem.TryGetValue(stem, out var entry)) return entry.DisplayName;
+        }
+        return (fallbackGameId ?? "").ToLowerInvariant() switch
+        {
+            "overwatch2" => "Overwatch 2",
+            "valorant" => "VALORANT",
+            "the_finals" => "THE FINALS",
+            "marvel_rivals" => "Marvel Rivals",
+            _ => string.IsNullOrWhiteSpace(processName)
+                ? "Game"
+                : Path.GetFileNameWithoutExtension(processName.Trim())
+        };
+    }
+
+    /// <summary>
+    /// Scans running processes against the allowlist (throttled to at most once every 3s unless forceFresh).
+    /// Returns the canonical exe name (e.g. "Overwatch.exe") or null.
+    /// </summary>
+    public static string? DetectRunningProcess(bool forceFresh = false)
+    {
+        lock (ScanLock)
+        {
+            long now = Environment.TickCount64;
+            if (!forceFresh && now - _lastScanTickMs < 3000)
+            {
+                return _lastDetectedProcess;
+            }
+            _lastScanTickMs = now;
+            string? found = null;
+            Process[]? procs = null;
+            try
+            {
+                procs = Process.GetProcesses();
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    try
+                    {
+                        string name = procs[i].ProcessName;
+                        if (ByStem.TryGetValue(name, out var entry))
+                        {
+                            found = entry.ProcessExe;
+                            break;
+                        }
+                    }
+                    catch
+                    {
+                        // Process exited mid-enumeration or access denied
+                    }
+                }
+            }
+            catch
+            {
+                // Keep null on unexpected enumeration error
+            }
+            finally
+            {
+                if (procs != null)
+                {
+                    for (int i = 0; i < procs.Length; i++)
+                    {
+                        try { procs[i].Dispose(); } catch { }
+                    }
+                }
+            }
+            _lastDetectedProcess = found;
+            return found;
+        }
+    }
+}
+
+/// <summary>
 /// Persistent background telemetry hub decoupled from MonitorWidget visibility.
 /// Polls the lightweight /api/widget-status endpoint (5000ms in-game, 2000ms idle),
 /// feeds PerfLogger & GameBoostService uninterrupted even when the widget is hidden,
@@ -215,6 +323,7 @@ internal sealed class SharedRtssReader : IDisposable
 internal sealed class ZeroFrameTelemetryService : IDisposable
 {
     private const int HistoryCapacity = 120;
+    internal static readonly TimeSpan NotRecordingGracePeriod = TimeSpan.FromSeconds(12);
     private readonly string _baseUrl;
     private readonly SharedRtssReader _rtssReader;
     private readonly ZeroFramePerfLogger _perfLogger;
@@ -239,6 +348,10 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
     /// <summary>Force the next poll to re-read ultra/webcam state (after a control click).</summary>
     public void InvalidateControlState() => Interlocked.Exchange(ref _lastAuxTickMs, -100000);
     private volatile string _telemetryMode = "monitor_and_store";
+    private volatile bool _notRecordingAlertEnabled = true;
+    private DateTime? _supportedGameSinceUtc;
+    private DateTime? _unarmedSinceUtc;
+    private bool _notRecordingBalloonFiredForSession;
     private int _lastQueueAlertSeq;
     private DateTime? _recStartedUtc;
     private bool _wasRecording;
@@ -246,9 +359,15 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
 
     public event Action<WidgetTelemetrySnapshot, bool>? SnapshotUpdated;
     public event Action<DesktopQueueAlertPayload>? QueueAlertReceived;
+    public event Action<WidgetTelemetrySnapshot, string>? NotRecordingWarningTriggered;
 
     public string TelemetryMode => _telemetryMode;
     public string BaseUrl => _baseUrl;
+
+    public void SetNotRecordingAlertEnabled(bool enabled)
+    {
+        _notRecordingAlertEnabled = enabled;
+    }
 
     public void SetTelemetryMode(string? mode)
     {
@@ -310,12 +429,16 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
                 // Never crash telemetry loop
             }
 
-            // Fast 2s cadence while in queue/menu or during an active inactivity countdown;
-            // Zero Impact stays 8s steady in-match, normal modes stay 5s in-match / 2s idle.
+            // Fast 2s cadence while in queue/menu, during an active inactivity countdown,
+            // or while a supported game is running unarmed (so the 12s Not Recording alert
+            // fires promptly and clears immediately once recording/replay starts).
             var snap = LatestSnapshot;
             bool inQueueOrAlert = string.Equals(snap.MatchState, "menu_or_queue", StringComparison.OrdinalIgnoreCase)
                 || snap.InactivityKickEpoch.HasValue;
-            int delayMs = inQueueOrAlert
+            bool supportedGameUnarmed = !string.IsNullOrEmpty(snap.ActiveProcess)
+                && SupportedGameDetector.IsSupportedProcess(snap.ActiveProcess)
+                && (!snap.ControllerOnline || !snap.ObsConnected || (!snap.RecordingActive && !snap.ReplayBufferActive));
+            int delayMs = inQueueOrAlert || supportedGameUnarmed
                 ? 2000
                 : (_telemetryMode == "zero_impact" ? 8000 : (gameRunning ? 5000 : 2000));
             try
@@ -538,6 +661,66 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         next.WebcamEnabled = _auxWebcamEnabled;
         next.WebcamDevice = _auxWebcamDevice;
 
+        // Local supported-game fallback: guarantees instant widget auto-show & safeguard tracking
+        // even when a game (e.g. Overwatch.exe) was launched BEFORE ZeroFrame, while the Node
+        // controller is still booting/offline, or while TelemetryMode == "zero_impact" (no RTSS).
+        if (string.IsNullOrEmpty(next.ActiveProcess))
+        {
+            string? localGame = SupportedGameDetector.DetectRunningProcess();
+            if (!string.IsNullOrEmpty(localGame))
+            {
+                next.ActiveProcess = localGame;
+            }
+        }
+
+        // Unmissable "Not Recording / OBS Not Armed" safeguard tracking:
+        // Fires once per game session if a supported game is active for > 12s and OBS is offline/unarmed.
+        bool supportedGameActive = !string.IsNullOrEmpty(next.ActiveProcess)
+            && SupportedGameDetector.IsSupportedProcess(next.ActiveProcess);
+        bool isUnarmed = !next.ControllerOnline
+            || !next.ObsConnected
+            || (!next.RecordingActive && !next.ReplayBufferActive);
+        string? notRecordingReason = null;
+        bool fireBalloon = false;
+        DateTime nowUtc = DateTime.UtcNow;
+
+        lock (_lock)
+        {
+            if (!supportedGameActive)
+            {
+                _supportedGameSinceUtc = null;
+                _unarmedSinceUtc = null;
+                _notRecordingBalloonFiredForSession = false;
+            }
+            else
+            {
+                _supportedGameSinceUtc ??= nowUtc;
+                if (!_notRecordingAlertEnabled || !isUnarmed)
+                {
+                    _unarmedSinceUtc = null;
+                }
+                else
+                {
+                    _unarmedSinceUtc ??= nowUtc;
+                    bool sessionPastGrace = (nowUtc - _supportedGameSinceUtc.Value) >= NotRecordingGracePeriod;
+                    bool unarmedPastGrace = (nowUtc - _unarmedSinceUtc.Value) >= NotRecordingGracePeriod;
+                    if (sessionPastGrace && unarmedPastGrace)
+                    {
+                        notRecordingReason = !next.ControllerOnline
+                            ? "controller_offline"
+                            : (!next.ObsConnected ? "obs_offline" : "not_armed");
+                        next.NotRecordingAlertActive = true;
+                        next.NotRecordingAlertKind = notRecordingReason;
+                        if (!_notRecordingBalloonFiredForSession)
+                        {
+                            _notRecordingBalloonFiredForSession = true;
+                            fireBalloon = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // Honest FPS separation: NEVER substitute OBS's 60 fps canvas rate as game FPS!
         // Only record real game FPS/frametime samples from RTSS shared memory.
         double sampleFps = rtss != null ? rtss.Fps : 0;
@@ -605,6 +788,18 @@ internal sealed class ZeroFrameTelemetryService : IDisposable
         catch
         {
             // Isolate UI subscriber errors
+        }
+
+        if (fireBalloon && notRecordingReason != null)
+        {
+            try
+            {
+                NotRecordingWarningTriggered?.Invoke(next, notRecordingReason);
+            }
+            catch
+            {
+                // Isolate UI subscriber errors
+            }
         }
 
         return gameRunning;

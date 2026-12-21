@@ -124,6 +124,10 @@ internal sealed class WidgetTelemetrySnapshot
     public bool UltraGamingMode { get; set; }
     public bool WebcamEnabled { get; set; }
     public string? WebcamDevice { get; set; }
+    /// <summary>True when a supported game has been active > 12s while controller/OBS is offline or neither REC nor Replay is active.</summary>
+    public bool NotRecordingAlertActive { get; set; }
+    /// <summary>"controller_offline" | "obs_offline" | "not_armed" when NotRecordingAlertActive is true.</summary>
+    public string? NotRecordingAlertKind { get; set; }
 }
 
 /// <summary>
@@ -136,6 +140,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
     private const int WsExToolWindow = 0x00000080;
     private const int WsExNoActivate = 0x08000000;
     private static readonly IntPtr HwndTopMost = new(-1);
+    private static readonly IntPtr HwndNoTopMost = new(-2);
     private const uint SwpNoActivate = 0x0010;
     private const uint SwpShowWindow = 0x0040;
     private const uint SwpNoMove = 0x0002;
@@ -150,6 +155,10 @@ internal sealed class ZeroFrameMonitorWidget : Form
         int cx,
         int cy,
         uint uFlags);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
     private const int WidgetWidth = 364;
     private const int HistoryCapacity = 120;
     private static readonly string RtssExePath = @"C:\Program Files (x86)\RivaTuner Statistics Server\RTSS.exe";
@@ -243,9 +252,6 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
         ApplyInitialPlacement();
 
-        // Subscribe to persistent background TelemetryService (widget does 0 HTTP / 0 RTSS work when hidden!)
-        _telemetry.SnapshotUpdated += OnTelemetrySnapshotUpdated;
-
         MouseDown += OnWidgetMouseDown;
         MouseMove += OnWidgetMouseMove;
         MouseUp += OnWidgetMouseUp;
@@ -260,6 +266,7 @@ internal sealed class ZeroFrameMonitorWidget : Form
         };
         VisibleChanged += (_, _) =>
         {
+            _isWidgetVisible = Visible;
             _telemetry.SetControlStateWanted(Visible);
             if (Visible)
             {
@@ -269,9 +276,31 @@ internal sealed class ZeroFrameMonitorWidget : Form
             _onVisibilityChanged(Visible);
         };
 
-        // Ensure the Win32 handle exists even when starting hidden (OnlyShowInGame=true),
-        // so background TelemetryService snapshots can BeginInvoke to auto-show the widget on game launch.
+        // Ensure the Win32 handle exists BEFORE subscribing to TelemetryService,
+        // so even the very first background snapshot can BeginInvoke to auto-show on game launch.
         CreateHandle();
+        _cachedScreenCount = Screen.AllScreens.Length;
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+
+        // Subscribe to persistent background TelemetryService (widget does 0 HTTP / 0 RTSS work when hidden!)
+        _telemetry.SnapshotUpdated += OnTelemetrySnapshotUpdated;
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (IsDisposed) return;
+        try
+        {
+            if (IsHandleCreated)
+            {
+                BeginInvoke(() =>
+                {
+                    _cachedScreenCount = Screen.AllScreens.Length;
+                    SyncVisibilityForGameState(_lastKnownGameRunning);
+                });
+            }
+        }
+        catch { }
     }
 
     protected override bool ShowWithoutActivation => true;
@@ -290,7 +319,10 @@ internal sealed class ZeroFrameMonitorWidget : Form
     public bool OnlyShowInGame => _prefs.OnlyShowInGame;
     public string TelemetryMode => _prefs.TelemetryMode;
     private DateTime _prefsLastWriteUtc = DateTime.MinValue;
-    private bool _lastKnownGameRunning;
+    private volatile bool _lastKnownGameRunning;
+    private volatile bool _isWidgetVisible;
+    private volatile int _cachedScreenCount = 1;
+    private bool _lastNotRecordingBannerShown;
     private DateTime _testPreviewUntilUtc = DateTime.MinValue;
     private System.Windows.Forms.Timer? _testPreviewTimer;
 
@@ -302,13 +334,17 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
     public bool IsSingleMonitor => Screen.AllScreens.Length < 2;
 
+    private bool IsSingleMonitorCached => _cachedScreenCount < 2;
+
     /// <summary>True when the widget is suppressed purely by the single-monitor guard (for tray checkbox state).</summary>
     public bool IsSuppressedBySingleMonitorGuard => IsSingleMonitor && !_userRequestedShow && !IsTestPreviewActive();
 
-    public bool ShouldBeVisibleNow(bool gameRunning)
+    public bool ShouldBeVisibleNow(bool gameRunning) => ShouldBeVisibleCore(gameRunning, IsSingleMonitor);
+
+    private bool ShouldBeVisibleCore(bool gameRunning, bool singleMonitor)
     {
         if (IsTestPreviewActive()) return true;
-        if (IsSingleMonitor)
+        if (singleMonitor)
         {
             // Explicit user request only; ignore auto-show-on-game-detected entirely.
             return _userRequestedShow && _prefs.Visible;
@@ -346,35 +382,47 @@ internal sealed class ZeroFrameMonitorWidget : Form
             return;
         }
         _lastKnownGameRunning = gameRunning;
+        var screens = Screen.AllScreens;
+        _cachedScreenCount = screens.Length;
         bool previewing = IsTestPreviewActive();
-        bool want = ShouldBeVisibleNow(gameRunning);
+        bool want = ShouldBeVisibleCore(gameRunning, screens.Length < 2);
         if (want)
         {
             EnsureOnValidScreen(preferSecondary: gameRunning);
-            bool wasHidden = !Visible;
-            if (wasHidden)
-            {
-                Show();
-            }
+            if (!IsHandleCreated) CreateHandle();
+            bool wasHidden = !Visible || !IsWindowVisible(Handle);
 
             // Never pin HWND_TOPMOST over a fullscreen game on a single-monitor setup during normal gameplay
-            var screens = Screen.AllScreens;
             bool onPrimary = Screen.FromControl(this).Primary;
             bool safeForTopMost = _prefs.AlwaysOnTop && (previewing || !gameRunning || (screens.Length >= 2 && !onPrimary));
             if (TopMost != safeForTopMost)
             {
                 TopMost = safeForTopMost;
             }
-            // Only assert Win32 Z-order on hidden->visible transition or active preview (avoid per-tick Z-order churn!)
-            if (safeForTopMost && IsHandleCreated && (wasHidden || previewing))
+            if (wasHidden)
             {
-                SetWindowPos(Handle, HwndTopMost, Left, Top, Width, Height, SwpNoActivate | SwpShowWindow);
+                Show();
+                _isWidgetVisible = Visible;
+            }
+            // Assert Win32 visibility & Z-order strictly with SWP_NOACTIVATE on hidden->visible transition or active preview
+            // (zero focus steal, zero alt-tab, zero per-tick Z-order churn!)
+            if (IsHandleCreated && (wasHidden || (previewing && safeForTopMost)))
+            {
+                SetWindowPos(
+                    Handle,
+                    safeForTopMost ? HwndTopMost : HwndNoTopMost,
+                    Left,
+                    Top,
+                    Width,
+                    Height,
+                    SwpNoActivate | SwpShowWindow);
             }
             if (wasHidden) Invalidate();
         }
         else if (Visible)
         {
             Hide();
+            _isWidgetVisible = false;
         }
     }
 
@@ -478,24 +526,25 @@ internal sealed class ZeroFrameMonitorWidget : Form
             false);
     }
 
-    public void ReloadPreferencesFromDisk()
+    public void ReloadPreferencesFromDisk() => ReloadPreferencesFromDisk(gameRunningOverride: null);
+
+    public void ReloadPreferencesFromDisk(bool? gameRunningOverride)
     {
         if (IsDisposed) return;
         try
         {
             if (InvokeRequired)
             {
-                BeginInvoke(ReloadPreferencesFromDisk);
+                BeginInvoke(() => ReloadPreferencesFromDisk(gameRunningOverride));
                 return;
             }
             var loaded = WidgetPreferences.Load(_prefsPath);
             _prefsLastWriteUtc = File.Exists(_prefsPath) ? File.GetLastWriteTimeUtc(_prefsPath) : DateTime.MinValue;
             _prefs = loaded;
             _telemetry.SetTelemetryMode(_prefs.TelemetryMode);
-            TopMost = _prefs.AlwaysOnTop;
             Opacity = Math.Clamp(_prefs.Opacity, 0.5, 1.0);
             RefreshLayoutHeight();
-            SyncVisibilityForGameState(_lastKnownGameRunning);
+            SyncVisibilityForGameState(gameRunningOverride ?? _lastKnownGameRunning);
         }
         catch
         {
@@ -546,17 +595,21 @@ internal sealed class ZeroFrameMonitorWidget : Form
         if (_prefs.X.HasValue && _prefs.Y.HasValue)
         {
             var savedRect = new Rectangle(_prefs.X.Value, _prefs.Y.Value, Width, Height);
-            // If dual monitors exist and saved coords fell back onto the primary monitor (behind fullscreen games),
-            // automatically snap back to the secondary monitor!
-            if (secondary != null && !secondary.WorkingArea.IntersectsWith(savedRect))
+            // If dual monitors exist and saved coords fell onto the primary monitor (or barely grazed secondary),
+            // automatically snap cleanly onto the secondary monitor!
+            if (secondary != null)
             {
-                AnchorToScreenTopRight(secondary);
-                SaveCurrentPosition();
+                EnsureRectOnScreen(secondary, savedRect, out var placed);
+                Location = placed;
+                if (placed.X != _prefs.X.Value || placed.Y != _prefs.Y.Value) SaveCurrentPosition();
                 return;
             }
-            if (Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(savedRect)))
+            var matching = Screen.AllScreens.FirstOrDefault(s => s.WorkingArea.IntersectsWith(savedRect));
+            if (matching != null)
             {
-                Location = new Point(_prefs.X.Value, _prefs.Y.Value);
+                EnsureRectOnScreen(matching, savedRect, out var placed);
+                Location = placed;
+                if (placed.X != _prefs.X.Value || placed.Y != _prefs.Y.Value) SaveCurrentPosition();
                 return;
             }
         }
@@ -577,13 +630,17 @@ internal sealed class ZeroFrameMonitorWidget : Form
         string pin = (_prefs.PinnedScreen ?? "auto").ToLowerInvariant();
         // Respect explicit user pin to primary monitor; only auto-snap to secondary when pin is "secondary" or "auto"
         bool wantSecondary = pin == "secondary" || (pin == "auto" && preferSecondary);
-        if (wantSecondary && secondary != null && !secondary.WorkingArea.IntersectsWith(rect))
+        if (wantSecondary && secondary != null)
         {
-            AnchorToScreenTopRight(secondary);
-            SaveCurrentPosition();
+            if (EnsureRectOnScreen(secondary, rect, out var placed))
+            {
+                Location = placed;
+                SaveCurrentPosition();
+            }
             return;
         }
-        if (!Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(rect)))
+        var current = Screen.AllScreens.FirstOrDefault(s => s.WorkingArea.IntersectsWith(rect));
+        if (current == null)
         {
             var target = pin == "primary" ? (Screen.PrimaryScreen ?? secondary) : (secondary ?? Screen.PrimaryScreen);
             if (target != null)
@@ -592,6 +649,33 @@ internal sealed class ZeroFrameMonitorWidget : Form
                 SaveCurrentPosition();
             }
         }
+        else if (EnsureRectOnScreen(current, rect, out var placed))
+        {
+            Location = placed;
+            SaveCurrentPosition();
+        }
+    }
+
+    private static bool EnsureRectOnScreen(Screen target, Rectangle rect, out Point placed)
+    {
+        var wa = target.WorkingArea;
+        if (wa.Contains(rect))
+        {
+            placed = rect.Location;
+            return false;
+        }
+        var overlap = Rectangle.Intersect(wa, rect);
+        if (!overlap.IsEmpty && overlap.Width >= rect.Width / 2 && overlap.Height >= rect.Height / 2)
+        {
+            int maxLeft = Math.Max(wa.Left, wa.Right - rect.Width);
+            int maxTop = Math.Max(wa.Top, wa.Bottom - rect.Height);
+            placed = new Point(Math.Clamp(rect.Left, wa.Left, maxLeft), Math.Clamp(rect.Top, wa.Top, maxTop));
+            return placed != rect.Location;
+        }
+        int x = wa.Right - rect.Width - 20;
+        int y = wa.Top + 20;
+        placed = new Point(Math.Max(wa.Left + 8, x), Math.Max(wa.Top + 8, y));
+        return true;
     }
 
     private void AnchorToScreenTopRight(Screen screen)
@@ -612,11 +696,15 @@ internal sealed class ZeroFrameMonitorWidget : Form
         _snap.InactivityKickEpoch.HasValue &&
         _snap.InactivityKickEpoch.Value > DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
+    private bool HasActiveNotRecordingBanner() => _snap.NotRecordingAlertActive;
+
     private const int ControlsGridHeight = 54;
 
     private int ComputeDesiredHeight()
     {
-        int extra = HasActiveInactivityBanner() ? 30 : 0;
+        int extra = 0;
+        if (HasActiveNotRecordingBanner()) extra += 32;
+        if (HasActiveInactivityBanner()) extra += 30;
         // Mid-game 2x2 control grid: 2 rows x 24px + 6px row gap + 6px lead-in spacing
         if (_prefs.ShowQuickActions) extra += ControlsGridHeight + 6;
         if (IsZeroImpact()) return 90 + extra;
@@ -791,12 +879,12 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
         bool knownGameProcess = !string.IsNullOrEmpty(next.ActiveProcess);
         bool gameRunning = knownGameProcess || next.Rtss != null;
-        bool wantVisible = ShouldBeVisibleNow(gameRunning);
+        bool wantVisible = ShouldBeVisibleCore(gameRunning, IsSingleMonitorCached);
 
-        // If hidden, no prefs changed, and still shouldn't show: do 0 UI work!
-        if (!Visible && !wantVisible && !prefsChanged)
+        // If hidden, no prefs changed, game state unchanged, and still shouldn't show: do 0 UI work!
+        // Never touch WinForms Control.Visible or Screen.AllScreens on this background thread.
+        if (!_isWidgetVisible && !wantVisible && !prefsChanged && gameRunning == _lastKnownGameRunning)
         {
-            _lastKnownGameRunning = gameRunning;
             return;
         }
 
@@ -806,11 +894,13 @@ internal sealed class ZeroFrameMonitorWidget : Form
             {
                 BeginInvoke(() =>
                 {
-                    if (prefsChanged) ReloadPreferencesFromDisk();
+                    if (IsDisposed) return;
+                    if (prefsChanged) ReloadPreferencesFromDisk(gameRunning);
+                    bool wasVisible = Visible;
                     SyncVisibilityForGameState(gameRunning);
                     if (Visible)
                     {
-                        ApplySnapshotOnUi(next, rtssRunning, syncFullHistory: false);
+                        ApplySnapshotOnUi(next, rtssRunning, syncFullHistory: !wasVisible);
                     }
                 });
             }
@@ -886,6 +976,14 @@ internal sealed class ZeroFrameMonitorWidget : Form
         bool wantTopMost = _prefs.AlwaysOnTop && (!gameRunning || onSecondary);
         if (TopMost != wantTopMost) TopMost = wantTopMost;
 
+        bool bannerNow = HasActiveNotRecordingBanner();
+        if (bannerNow != _lastNotRecordingBannerShown)
+        {
+            _lastNotRecordingBannerShown = bannerNow;
+            RefreshLayoutHeight();
+            return;
+        }
+
         if (Visible)
         {
             Invalidate();
@@ -959,6 +1057,12 @@ internal sealed class ZeroFrameMonitorWidget : Form
             case "toggle_rec":
                 _onToggleRecord();
                 break;
+            case "arm_recording":
+                if (_snap.ControllerOnline && _snap.ObsConnected && !_snap.RecordingActive && !_snap.ReplayBufferActive)
+                    _onToggleRecord();
+                else
+                    _onOpenStudio();
+                break;
             case "save_replay":
                 _onSaveReplay();
                 break;
@@ -1009,18 +1113,21 @@ internal sealed class ZeroFrameMonitorWidget : Form
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         _hitboxes.Clear();
 
-        // Outer matte shell + peripheral-vision top accent bar (Red = REC, Green = IDLE, Cobalt = Replay, Amber = Offline)
+        // Outer matte shell + peripheral-vision top accent bar (Red = REC or Not Recording Alert, Green = IDLE, Cobalt = Replay, Amber = Offline)
         var outerRect = new Rectangle(0, 0, Width - 1, Height - 1);
-        Color accentCol = !_snap.ControllerOnline || !_snap.ObsConnected
-            ? ColAmber
-            : _snap.RecordingActive
-                ? ColRed
-                : _snap.ReplayBufferActive
-                    ? ColBlue
-                    : ColGreen;
+        bool notRecAlert = HasActiveNotRecordingBanner();
+        Color accentCol = notRecAlert
+            ? ColRed
+            : !_snap.ControllerOnline || !_snap.ObsConnected
+                ? ColAmber
+                : _snap.RecordingActive
+                    ? ColRed
+                    : _snap.ReplayBufferActive
+                        ? ColBlue
+                        : ColGreen;
 
         using (var bgBrush = new SolidBrush(ColBg))
-        using (var borderPen = new Pen(ColBorder, 1.2f))
+        using (var borderPen = new Pen(notRecAlert ? ColRed : ColBorder, notRecAlert ? 1.5f : 1.2f))
         using (var outerPath = CreateRoundedRect(outerRect, 12))
         {
             g.FillPath(bgBrush, outerPath);
@@ -1037,6 +1144,34 @@ internal sealed class ZeroFrameMonitorWidget : Form
 
         // ─── HEADER BAR (Always shows live Recording Status + Match State) ───
         y = DrawHeader(g, pad, y, innerW);
+
+        // Unmissable red NOT RECORDING / OBS NOT ARMED safeguard banner (clickable to arm or open Studio)
+        if (notRecAlert)
+        {
+            string bannerText = _snap.NotRecordingAlertKind switch
+            {
+                "controller_offline" => "⚠ NOT RECORDING · CONTROLLER OFFLINE",
+                "obs_offline" => "⚠ OBS OFFLINE · NOT RECORDING — CLICK",
+                _ => "⚠ NOT RECORDING · OBS NOT ARMED — CLICK"
+            };
+            var nrRect = new Rectangle(pad, y + 4, innerW, 26);
+            _hitboxes.Add((nrRect, "arm_recording"));
+            bool hovered = _hoveredAction == "arm_recording";
+            using var nrBg = new SolidBrush(hovered ? Color.FromArgb(245, 200, 34, 42) : Color.FromArgb(238, 168, 22, 32));
+            using var nrBorder = new Pen(Color.FromArgb(255, 255, 130, 120), 1.4f);
+            using var nrPath = CreateRoundedRect(nrRect, 6);
+            g.FillPath(nrBg, nrPath);
+            g.DrawPath(nrBorder, nrPath);
+            TextRenderer.DrawText(
+                g,
+                bannerText,
+                _fBold,
+                nrRect,
+                Color.White,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
+            );
+            y += 32;
+        }
 
         // Live OW2 Inactivity Kickout Countdown Banner Chip (if active)
         if (_snap.InactivityKickEpoch.HasValue)
@@ -1170,6 +1305,12 @@ internal sealed class ZeroFrameMonitorWidget : Form
             dotCol = ColBlue;
             pillBg = ColBlueSoft;
             statusText = "REPLAY ARMED";
+        }
+        else if (HasActiveNotRecordingBanner())
+        {
+            dotCol = ColRed;
+            pillBg = ColRedSoft;
+            statusText = "NOT RECORDING";
         }
         else
         {
@@ -1824,7 +1965,10 @@ internal sealed class ZeroFrameMonitorWidget : Form
     {
         if (disposing)
         {
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             _telemetry.SnapshotUpdated -= OnTelemetrySnapshotUpdated;
+            _testPreviewTimer?.Stop();
+            _testPreviewTimer?.Dispose();
             _fBold.Dispose();
             _fHero.Dispose();
             _fSmall.Dispose();

@@ -175,7 +175,10 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     private readonly ToolStripMenuItem _startupItem;
     private readonly ToolStripMenuItem _micHypeItem;
     private readonly ToolStripMenuItem _gameBoostItem;
+    private readonly ToolStripMenuItem _notRecordingAlertItem;
     private readonly ToolStripMenuItem _widgetItem;
+    private bool _pendingArmBalloonActive;
+    private DateTime _pendingArmBalloonShownUtc = DateTime.MinValue;
     private readonly HotkeyMessageWindow? _hotkeyWindow;
     private readonly MicHypeMonitor _micMonitor;
     private readonly SharedRtssReader _rtssReader;
@@ -221,6 +224,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
     {
         public bool GameBoostEnabled { get; set; } = false; // Opt-in on fresh installs (Friends Beta safe default)
         public bool MicHypeEnabled { get; set; } = false;   // Opt-in OFF by default so Win11 mic privacy indicator stays off (B12)
+        public bool NotRecordingAlertEnabled { get; set; } = true; // Safeguard warning if a supported game runs > 12s while OBS is unarmed/offline
     }
 
     private static void SeedCanaryDataFromStableIfNeeded(string stableDir, string canaryDir)
@@ -297,7 +301,8 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             SaveDesktopPreferences(_desktopPrefsPath, new DesktopPreferences
             {
                 GameBoostEnabled = _gameBoostItem.Checked,
-                MicHypeEnabled = _micHypeItem.Checked
+                MicHypeEnabled = _micHypeItem.Checked,
+                NotRecordingAlertEnabled = _notRecordingAlertItem.Checked
             });
             ShowBalloon("ZeroFrame", _micHypeItem.Checked ? "Vocal detector (Laugh / Rage / Hype) armed." : "Vocal detector paused.");
         };
@@ -313,11 +318,31 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             SaveDesktopPreferences(_desktopPrefsPath, new DesktopPreferences
             {
                 GameBoostEnabled = _gameBoostItem.Checked,
-                MicHypeEnabled = _micHypeItem.Checked
+                MicHypeEnabled = _micHypeItem.Checked,
+                NotRecordingAlertEnabled = _notRecordingAlertItem.Checked
             });
             ShowBalloon("ZeroFrame", _gameBoostItem.Checked
                 ? "Auto Game Boost armed (lowers background apps & pauses wallpaper in-game, fully reversible)."
                 : "Auto Game Boost off (all priorities restored).");
+        };
+
+        _notRecordingAlertItem = new ToolStripMenuItem("Not Recording Warning (In-Game)")
+        {
+            CheckOnClick = true,
+            Checked = desktopPrefs.NotRecordingAlertEnabled
+        };
+        _notRecordingAlertItem.Click += (_, _) =>
+        {
+            _telemetry?.SetNotRecordingAlertEnabled(_notRecordingAlertItem.Checked);
+            SaveDesktopPreferences(_desktopPrefsPath, new DesktopPreferences
+            {
+                GameBoostEnabled = _gameBoostItem.Checked,
+                MicHypeEnabled = _micHypeItem.Checked,
+                NotRecordingAlertEnabled = _notRecordingAlertItem.Checked
+            });
+            ShowBalloon("ZeroFrame", _notRecordingAlertItem.Checked
+                ? "Not Recording safeguard warning enabled (alerts after 12s in-game if unarmed)."
+                : "Not Recording safeguard warning muted.");
         };
 
         _widgetItem = new ToolStripMenuItem("2nd-Monitor Telemetry Widget")
@@ -343,6 +368,7 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_micHypeItem);
         menu.Items.Add(_gameBoostItem);
+        menu.Items.Add(_notRecordingAlertItem);
         var trayNtfyItem = new ToolStripMenuItem("Phone Push Alerts (ntfy)") { CheckOnClick = false };
         var trayDiscordItem = new ToolStripMenuItem("Discord Channel Alerts") { CheckOnClick = false };
         trayNtfyItem.Click += (_, _) => _ = ToggleAlertChannelFromTrayAsync("ntfy");
@@ -385,6 +411,20 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         {
             if (e.Button == MouseButtons.Left) OpenStudioWindow();
         };
+        _trayIcon.BalloonTipClicked += (_, _) =>
+        {
+            if (_pendingArmBalloonActive && (DateTime.UtcNow - _pendingArmBalloonShownUtc).TotalMinutes < 5)
+            {
+                _pendingArmBalloonActive = false;
+                var snap = _telemetry?.LatestSnapshot;
+                if (snap != null && snap.ControllerOnline && snap.ObsConnected && !snap.RecordingActive && !snap.ReplayBufferActive)
+                {
+                    _ = TriggerToggleRecordAsync();
+                    return;
+                }
+            }
+            OpenStudioWindow();
+        };
 
         // Native Win32 global hotkeys stay alive even when WebView2 UI is completely disposed (NEVER register in Canary!)
         if (!Program.IsCanary)
@@ -413,7 +453,9 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             _gameBoost,
             () => _backendProc is { HasExited: false } p ? p.Id : null
         );
+        _telemetry.SetNotRecordingAlertEnabled(_notRecordingAlertItem.Checked);
         _telemetry.QueueAlertReceived += alert => _uiSync.Post(_ => HandleQueueAlert(alert), null);
+        _telemetry.NotRecordingWarningTriggered += (snap, reason) => _uiSync.Post(_ => HandleNotRecordingWarning(snap, reason), null);
         _telemetry.SnapshotUpdated += (snap, gameRunning) =>
         {
             // Privacy: RTSS being present/hooked is NOT a game. Only open the mic when the controller
@@ -435,19 +477,25 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
             visible => _widgetItem.Checked = visible
         );
 
-        // Ensure handle exists on the UI thread so auto-show on game launch works seamlessly even when hidden at startup
+        // Ensure handle exists on the UI thread and immediately check for an already-running game
+        // so the 2nd-monitor widget appears right away even if Overwatch.exe launched before ZeroFrame!
         _ = _monitorWidget.Handle;
+        string? initialLocalGame = SupportedGameDetector.DetectRunningProcess(forceFresh: true);
+        var initialSnap = _telemetry.LatestSnapshot;
+        bool initialGameRunning = !string.IsNullOrEmpty(initialLocalGame)
+            || !string.IsNullOrEmpty(initialSnap.ActiveProcess)
+            || initialSnap.Rtss != null;
         if (forceShowWidget)
         {
             _monitorWidget.ShowWidget(forceOverrideInGame: true);
         }
-        else if (_monitorWidget.ShouldBeVisibleNow(gameRunning: false))
+        else if (_monitorWidget.ShouldBeVisibleNow(initialGameRunning))
         {
-            _monitorWidget.SyncVisibilityForGameState(gameRunning: false);
+            _monitorWidget.SyncVisibilityForGameState(initialGameRunning);
         }
         else
         {
-            // Single-monitor PCs: widget stays hidden until the user explicitly clicks "Show Widget".
+            // Single-monitor PCs or OnlyShowInGame with no game running: stay hidden until triggered.
             _widgetItem.Checked = _monitorWidget.PrefVisible && !_monitorWidget.IsSuppressedBySingleMonitorGuard;
         }
 
@@ -1172,11 +1220,31 @@ internal sealed class ZeroFrameTrayContext : ApplicationContext
         }
     }
 
-    private void ShowBalloon(string title, string body)
+    private void HandleNotRecordingWarning(WidgetTelemetrySnapshot snap, string reason)
     {
+        if (!_notRecordingAlertItem.Checked || _isQuitting) return;
+        string gameName = SupportedGameDetector.GetDisplayName(snap.ActiveProcess, snap.Game);
+        string body = reason switch
+        {
+            "controller_offline" => $"ZeroFrame: {gameName} is running and controller is offline — click to open.",
+            "obs_offline" => $"ZeroFrame: {gameName} is running and OBS is offline — click to fix.",
+            _ => $"ZeroFrame: {gameName} is running but NOT recording — click to arm."
+        };
+        _pendingArmBalloonActive = true;
+        _pendingArmBalloonShownUtc = DateTime.UtcNow;
+        ShowBalloon("ZeroFrame — Not Recording", body, ToolTipIcon.Warning, timeoutMs: 5000);
+    }
+
+    private void ShowBalloon(string title, string body, ToolTipIcon icon = ToolTipIcon.None, int timeoutMs = 2500)
+    {
+        if (icon != ToolTipIcon.Warning)
+        {
+            _pendingArmBalloonActive = false;
+        }
+        _trayIcon.BalloonTipIcon = icon;
         _trayIcon.BalloonTipTitle = title;
         _trayIcon.BalloonTipText = body;
-        _trayIcon.ShowBalloonTip(2500);
+        _trayIcon.ShowBalloonTip(timeoutMs);
     }
 
     private static bool IsAutoStartEnabled()
