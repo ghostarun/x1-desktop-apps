@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace SonarSwitch;
+namespace X1Box;
 
 internal sealed class OutputTarget
 {
@@ -32,13 +32,23 @@ internal sealed class AppConfig
     public bool BatteryAlertsEnabled { get; set; } = true;
     public int BatteryPollIntervalSeconds { get; set; } = 30;
     public List<int> LowBatteryThresholds { get; set; } = [25, 13, 0];
+
+    // Razer Viper V3 Pro mouse monitoring
+    public bool ShowMouseTrayIcon { get; set; } = true;
+    public bool MouseAlertsEnabled { get; set; } = true;
+    public int MousePollIntervalSeconds { get; set; } = 45;
+    public List<int> MouseLowBatteryThresholds { get; set; } = [20, 10, 5];
+
     public int PollIntervalSeconds { get; set; } = 5;
 
     public static string ConfigDir =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SonarSwitch");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "X1Box");
+
+    private static string LegacySonarSwitchConfigPath =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SonarSwitch", "config.json");
 
     public static string ConfigPath => Path.Combine(ConfigDir, "config.json");
-    public static string LogPath => Path.Combine(ConfigDir, "sonarswitch.log");
+    public static string LogPath => Path.Combine(ConfigDir, "x1box.log");
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -50,6 +60,13 @@ internal sealed class AppConfig
     {
         try
         {
+            if (!File.Exists(ConfigPath) && File.Exists(LegacySonarSwitchConfigPath))
+            {
+                Directory.CreateDirectory(ConfigDir);
+                File.Copy(LegacySonarSwitchConfigPath, ConfigPath, overwrite: false);
+                Log("Migrated config.json from SonarSwitch -> X1Box.");
+            }
+
             if (File.Exists(ConfigPath))
             {
                 string json = File.ReadAllText(ConfigPath);
@@ -204,10 +221,14 @@ internal sealed class AppConfig
         if (PollIntervalSeconds > 60) PollIntervalSeconds = 60;
         if (BatteryPollIntervalSeconds < 10) BatteryPollIntervalSeconds = 10;
         if (BatteryPollIntervalSeconds > 300) BatteryPollIntervalSeconds = 300;
+        if (MousePollIntervalSeconds < 15) MousePollIntervalSeconds = 15;
+        if (MousePollIntervalSeconds > 300) MousePollIntervalSeconds = 300;
         if (OsdDurationMs < 800) OsdDurationMs = 800;
         if (OsdDurationMs > 8000) OsdDurationMs = 8000;
         if (LowBatteryThresholds == null || LowBatteryThresholds.Count == 0)
             LowBatteryThresholds = [25, 13, 0];
+        if (MouseLowBatteryThresholds == null || MouseLowBatteryThresholds.Count == 0)
+            MouseLowBatteryThresholds = [20, 10, 5];
         if (string.IsNullOrWhiteSpace(Hotkey)) Hotkey = "Alt+F12";
     }
 

@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace SonarSwitch;
+namespace X1Box;
 
 internal sealed class HotkeyWindow : NativeWindow, IDisposable
 {

@@ -1,7 +1,7 @@
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 
-namespace SonarSwitch;
+namespace X1Box;
 
 internal enum TrayIconKind
 {
@@ -50,19 +50,7 @@ internal static class IconFactory
         if (showBatteryNumber && batteryPercent.HasValue)
         {
             using var native16 = RenderBattery16(kind, Math.Clamp(batteryPercent.Value, 0, 100), isCharging);
-            if (targetW == 16 && targetH == 16)
-                return BitmapToIcon(native16);
-
-            // Nearest-neighbor scale to match higher-DPI system small icon metrics without blur.
-            using var scaled = new Bitmap(targetW, targetH, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(scaled))
-            {
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.PixelOffsetMode = PixelOffsetMode.Half;
-                g.Clear(Color.Transparent);
-                g.DrawImage(native16, 0, 0, targetW, targetH);
-            }
-            return BitmapToIcon(scaled);
+            return ScaleAndWrap(native16, targetW, targetH);
         }
 
         // Vector fallback when headset is offline or battery number overlay is disabled.
@@ -127,6 +115,54 @@ internal static class IconFactory
         return BitmapToIcon(bmp);
     }
 
+    public static Icon CreateMouse(int? batteryPercent, bool isCharging)
+    {
+        int targetW = Math.Max(16, GetSystemMetrics(SM_CXSMICON));
+        int targetH = Math.Max(16, GetSystemMetrics(SM_CYSMICON));
+        using var bmp = new Bitmap(16, 16, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+
+        if (batteryPercent.HasValue)
+        {
+            int pct = Math.Clamp(batteryPercent.Value, 0, 100);
+            Color fg = isCharging
+                ? Color.FromArgb(255, 52, 232, 158)        // emerald charging
+                : pct <= 10
+                    ? Color.FromArgb(255, 255, 77, 77)     // critical red
+                    : pct <= 20
+                        ? Color.FromArgb(255, 255, 148, 36) // low orange
+                        : Color.FromArgb(255, 90, 240, 120); // Razer green normal
+
+            DrawBatteryDigits(bmp, pct, dy: 4, fg, Color.FromArgb(190, 0, 0, 0));
+
+            // Distinct mouse cue: split left/right button top arc + white center scroll wheel
+            for (int x = 3; x <= 6; x++) bmp.SetPixel(x, 0, fg);
+            for (int x = 9; x <= 12; x++) bmp.SetPixel(x, 0, fg);
+            bmp.SetPixel(2, 1, fg); bmp.SetPixel(13, 1, fg);
+            bmp.SetPixel(7, 1, Color.White); bmp.SetPixel(8, 1, Color.White);
+            bmp.SetPixel(7, 2, fg); bmp.SetPixel(8, 2, fg);
+
+            if (isCharging)
+            {
+                Color chg = Color.FromArgb(255, 52, 232, 158);
+                for (int x = 3; x <= 12; x++) bmp.SetPixel(x, 15, chg);
+            }
+        }
+        else
+        {
+            // Offline / asleep slate mouse silhouette
+            Color fg = Color.FromArgb(255, 150, 160, 174);
+            for (int x = 6; x <= 9; x++) { bmp.SetPixel(x, 2, fg); bmp.SetPixel(x, 13, fg); }
+            for (int y = 4; y <= 11; y++) { bmp.SetPixel(4, y, fg); bmp.SetPixel(11, y, fg); }
+            bmp.SetPixel(5, 3, fg); bmp.SetPixel(10, 3, fg);
+            bmp.SetPixel(5, 12, fg); bmp.SetPixel(10, 12, fg);
+            for (int x = 5; x <= 10; x++) bmp.SetPixel(x, 6, fg);
+            bmp.SetPixel(7, 4, fg); bmp.SetPixel(8, 4, fg);
+            bmp.SetPixel(7, 5, fg); bmp.SetPixel(8, 5, fg);
+        }
+
+        return ScaleAndWrap(bmp, targetW, targetH);
+    }
+
     private static Bitmap RenderBattery16(TrayIconKind kind, int pct, bool isCharging)
     {
         var bmp = new Bitmap(16, 16, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -147,26 +183,11 @@ internal static class IconFactory
                             ? Color.FromArgb(255, 255, 188, 40) // bright amber = speakers
                             : Color.FromArgb(255, 210, 218, 230); // neutral slate
 
-        // Giant pixel-crisp digits on transparent background (matches FanControl's legibility)
+        // Giant pixel-crisp digits on transparent background
         int dy = isHeadphones ? 4 : 1;
-        if (pct >= 100)
-        {
-            DrawGlyph(bmp, GlyphsCompact['1'], 0, dy, fg, shadow);
-            DrawGlyph(bmp, GlyphsCompact['0'], 4, dy, fg, shadow);
-            DrawGlyph(bmp, GlyphsCompact['0'], 10, dy, fg, shadow);
-        }
-        else if (pct >= 10)
-        {
-            string s = pct.ToString();
-            DrawGlyph(bmp, Glyphs6x10[s[0]], 1, dy, fg, shadow);
-            DrawGlyph(bmp, Glyphs6x10[s[1]], 9, dy, fg, shadow);
-        }
-        else
-        {
-            DrawGlyph(bmp, Glyphs6x10[pct.ToString()[0]], 5, dy, fg, shadow);
-        }
+        DrawBatteryDigits(bmp, pct, dy, fg, shadow);
 
-        // Unmistakable SonarSwitch cue: slim top headphone headband OR slim bottom speaker/soundbar bar
+        // Unmistakable headset cue: slim top headphone headband OR slim bottom soundbar bar
         if (isHeadphones)
         {
             for (int x = 3; x <= 12; x++) bmp.SetPixel(x, 0, fg);
@@ -188,6 +209,42 @@ internal static class IconFactory
         }
 
         return bmp;
+    }
+
+    private static Icon ScaleAndWrap(Bitmap native16, int targetW, int targetH)
+    {
+        if (targetW == 16 && targetH == 16)
+            return BitmapToIcon(native16);
+
+        using var scaled = new Bitmap(targetW, targetH, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(scaled))
+        {
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.Clear(Color.Transparent);
+            g.DrawImage(native16, 0, 0, targetW, targetH);
+        }
+        return BitmapToIcon(scaled);
+    }
+
+    private static void DrawBatteryDigits(Bitmap bmp, int pct, int dy, Color fg, Color shadow)
+    {
+        if (pct >= 100)
+        {
+            DrawGlyph(bmp, GlyphsCompact['1'], 0, dy, fg, shadow);
+            DrawGlyph(bmp, GlyphsCompact['0'], 4, dy, fg, shadow);
+            DrawGlyph(bmp, GlyphsCompact['0'], 10, dy, fg, shadow);
+        }
+        else if (pct >= 10)
+        {
+            string s = pct.ToString();
+            DrawGlyph(bmp, Glyphs6x10[s[0]], 1, dy, fg, shadow);
+            DrawGlyph(bmp, Glyphs6x10[s[1]], 9, dy, fg, shadow);
+        }
+        else
+        {
+            DrawGlyph(bmp, Glyphs6x10[pct.ToString()[0]], 5, dy, fg, shadow);
+        }
     }
 
     private static void DrawGlyph(Bitmap bmp, string[] rows, int ox, int oy, Color color, Color shadow)

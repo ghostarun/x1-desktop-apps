@@ -12,6 +12,18 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [X1Box 2.0.0] — 2026-12-21 *(Renamed from SonarSwitch)*
+
+**Git tag:** `x1box-v2.0.0`
+
+### Added & Changed
+- **Renamed `SonarSwitch/` → `X1Box/` (`X1Box.exe`):** Unified lightweight tray utility with automatic `%LOCALAPPDATA%\SonarSwitch\config.json` migration and automatic cleanup of the legacy `HKCU:\...\Run\SonarSwitch` startup entry.
+- **Zero-Synapse Razer Viper V3 Pro Monitor (`RazerMouseMonitor.cs`):** Direct shared-access Win32 HID feature-report reader (`VID 0x1532`, PIDs `0x00C0`/`0x00C1`/`0x00DE`/`0x00DF`, `access=0`) reporting live battery %, charging state, DPI, and legacy polling rate with zero Synapse processes required.
+- **Dual Crisp `16×16` Pixel-Grid Tray Icons (`IconFactory.cs`):** Added dedicated mouse battery tray icon (Razer green + split button arc & white scroll wheel, emerald charging bar, orange ≤ 20%, red ≤ 10%) alongside the cyan/amber headset/speakers icon.
+- **Mouse Low-Battery & Charged Alerts (`Program.cs`, `AppConfig.cs`):** Hysteresis-guarded OSD alerts (`[20, 10, 5]`%), one-shot 100% charged toast, **`Mouse (Viper V3 Pro)`** tray submenu, sleep-safe battery caching, and combined `--battery` / `--status` JSON output.
+
+---
+
 ## [SonarSwitch 1.1.1] — 2026-12-21
 
 **Git tag:** `sonarswitch-v1.1.1`

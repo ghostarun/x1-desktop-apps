@@ -1,7 +1,7 @@
 using System.Net.Security;
 using System.Text.Json;
 
-namespace SonarSwitch;
+namespace X1Box;
 
 internal sealed class SonarAudioDevice
 {

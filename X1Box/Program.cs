@@ -2,14 +2,15 @@ using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Win32;
 
-namespace SonarSwitch;
+namespace X1Box;
 
 internal static class Program
 {
-    private const string MutexName = "Local\\SonarSwitch_SingleInstance";
+    private const string MutexName = "Local\\X1Box_SingleInstance";
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string RunValueName = "SonarSwitch";
-    public const string AppVersion = "1.1.1";
+    private const string RunValueName = "X1Box";
+    private const string LegacyRunValueName = "SonarSwitch";
+    public const string AppVersion = "2.0.0";
 
     [STAThread]
     private static int Main(string[] args)
@@ -36,11 +37,11 @@ internal static class Program
             return 0;
         }
 
-        AppConfig.Log($"Starting SonarSwitch v{AppVersion} (PID {Environment.ProcessId})");
+        AppConfig.Log($"Starting X1Box v{AppVersion} (PID {Environment.ProcessId})");
         ApplicationConfiguration.Initialize();
         using var ctx = new TrayAppContext(config);
         Application.Run(ctx);
-        AppConfig.Log("SonarSwitch exited cleanly.");
+        AppConfig.Log("X1Box exited cleanly.");
         return 0;
     }
 
@@ -60,22 +61,37 @@ internal static class Program
 
         if (cmd == "--battery")
         {
-            var bat = BatteryMonitor.ReadAsync().GetAwaiter().GetResult();
+            var hs = BatteryMonitor.ReadAsync().GetAwaiter().GetResult();
+            var ms = RazerMouseMonitor.ReadAsync().GetAwaiter().GetResult();
             string batJson = JsonSerializer.Serialize(new
             {
-                available = bat.Available,
-                headsetOnline = bat.HeadsetOnline,
-                isCharging = bat.IsCharging,
-                headsetPercent = bat.HeadsetPercent,
-                rawHeadsetLevel = bat.RawHeadsetLevel,
-                dockPercent = bat.DockPercent,
-                rawDockLevel = bat.RawDockLevel,
-                statusByte = $"0x{bat.StatusByte:X2}",
-                error = bat.Error
+                headset = new
+                {
+                    available = hs.Available,
+                    online = hs.HeadsetOnline,
+                    isCharging = hs.IsCharging,
+                    percent = hs.HeadsetPercent,
+                    dockPercent = hs.DockPercent,
+                    statusByte = $"0x{hs.StatusByte:X2}",
+                    error = hs.Error
+                },
+                mouse = new
+                {
+                    available = ms.Available,
+                    device = ms.DeviceName,
+                    mode = ms.Mode,
+                    percent = ms.BatteryPercent,
+                    raw = ms.RawBattery,
+                    isCharging = ms.IsCharging,
+                    dpiX = ms.DpiX,
+                    dpiY = ms.DpiY,
+                    pollingHz = ms.PollingHz,
+                    error = ms.Error
+                }
             }, new JsonSerializerOptions { WriteIndented = true });
             File.WriteAllText(Path.Combine(AppConfig.ConfigDir, "battery.json"), batJson);
             Console.WriteLine(batJson);
-            return bat.Available && bat.Error == null ? 0 : 2;
+            return (hs.Available || ms.Available) ? 0 : 2;
         }
 
         var state = sonar.GetStateAsync().GetAwaiter().GetResult();
@@ -127,8 +143,10 @@ internal static class Program
         // --status / --check
         var (hkOk, hkErr) = HotkeyWindow.Probe(config.Hotkey);
         var batStatus = BatteryMonitor.ReadAsync().GetAwaiter().GetResult();
+        var mouseStatus = RazerMouseMonitor.ReadAsync().GetAwaiter().GetResult();
         var summary = new
         {
+            app = "X1Box",
             version = AppVersion,
             connected = state.Connected,
             sonarUrl = state.SonarUrl,
@@ -145,15 +163,29 @@ internal static class Program
             allowManualSecondaryMic = config.AllowManualSecondaryMic,
             floatingOsdEnabled = config.FloatingOsdEnabled,
             showBatteryOnTrayIcon = config.ShowBatteryOnTrayIcon,
+            showMouseTrayIcon = config.ShowMouseTrayIcon,
             batteryAlertsEnabled = config.BatteryAlertsEnabled,
-            battery = new
+            mouseAlertsEnabled = config.MouseAlertsEnabled,
+            headsetBattery = new
             {
                 available = batStatus.Available,
-                headsetOnline = batStatus.HeadsetOnline,
+                online = batStatus.HeadsetOnline,
                 isCharging = batStatus.IsCharging,
-                headsetPercent = batStatus.HeadsetPercent,
+                percent = batStatus.HeadsetPercent,
                 dockPercent = batStatus.DockPercent,
                 error = batStatus.Error
+            },
+            mouseBattery = new
+            {
+                available = mouseStatus.Available,
+                device = mouseStatus.DeviceName,
+                mode = mouseStatus.Mode,
+                percent = mouseStatus.BatteryPercent,
+                isCharging = mouseStatus.IsCharging,
+                dpiX = mouseStatus.DpiX,
+                dpiY = mouseStatus.DpiY,
+                pollingHz = mouseStatus.PollingHz,
+                error = mouseStatus.Error
             },
             startupEnabled = IsStartupEnabled()
         };
@@ -182,6 +214,7 @@ internal static class Program
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true)
                 ?? Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
+            key.DeleteValue(LegacyRunValueName, throwOnMissingValue: false);
             if (enable)
             {
                 string exe = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName ?? "";
@@ -207,11 +240,14 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly HotkeyWindow _hotkey = new();
     private readonly OsdToastForm _osd = new();
     private readonly NotifyIcon _tray;
+    private readonly NotifyIcon _mouseTray;
     private readonly System.Windows.Forms.Timer _pollTimer;
     private readonly System.Windows.Forms.Timer _batteryTimer;
+    private readonly System.Windows.Forms.Timer _mouseTimer;
 
     private readonly ToolStripMenuItem _headerItem;
     private readonly ToolStripMenuItem _batteryItem;
+    private readonly ToolStripMenuItem _mouseItem;
     private readonly ToolStripMenuItem _toggleItem;
     private readonly ToolStripMenuItem _primaryOutItem;
     private readonly ToolStripMenuItem _secondaryOutItem;
@@ -226,26 +262,36 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly ToolStripMenuItem _osdToggleItem;
     private readonly ToolStripMenuItem _batteryIconToggleItem;
     private readonly ToolStripMenuItem _batteryAlertsToggleItem;
+    private readonly ToolStripMenuItem _mouseIconToggleItem;
+    private readonly ToolStripMenuItem _mouseAlertsToggleItem;
     private readonly ToolStripMenuItem _notificationsItem;
     private readonly ToolStripMenuItem _startupItem;
     private readonly Dictionary<string, ToolStripMenuItem> _hotkeyItems = new(StringComparer.OrdinalIgnoreCase);
 
     private bool _busy;
     private bool _batteryBusy;
+    private bool _mouseBusy;
     private SonarState _lastState = new();
     private BatterySnapshot _lastBattery = new();
+    private MouseBatterySnapshot _lastMouse = new();
     private int? _lastAlertedThreshold;
     private int? _lastSeenHeadsetPercent;
+    private int? _lastMouseAlertedThreshold;
+    private bool _mouseFullNotified;
 
     private Icon? _currentIcon;
     private (TrayIconKind Kind, int? Pct, bool Charging, bool ShowNum)? _currentIconKey;
+
+    private Icon? _currentMouseIcon;
+    private (int? Pct, bool Charging)? _currentMouseIconKey;
 
     public TrayAppContext(AppConfig config)
     {
         _config = config;
 
-        _headerItem = new ToolStripMenuItem("Connecting to SteelSeries Sonar...") { Enabled = false };
-        _batteryItem = new ToolStripMenuItem("Battery: Reading Arctis Nova Pro...") { Enabled = false };
+        _headerItem = new ToolStripMenuItem("X1Box — Connecting to Sonar...") { Enabled = false };
+        _batteryItem = new ToolStripMenuItem("Headset: Reading Arctis Nova Pro...") { Enabled = false };
+        _mouseItem = new ToolStripMenuItem("Mouse: Reading Viper V3 Pro...") { Enabled = false };
         _toggleItem = new ToolStripMenuItem($"⇄ Toggle Output  ({_config.Hotkey})", null, async (_, _) => await ToggleOutputAsync())
         {
             Font = new Font(Control.DefaultFont, FontStyle.Bold)
@@ -296,8 +342,8 @@ internal sealed class TrayAppContext : ApplicationContext
             hkMenu.DropDownItems.Add(item);
         }
 
-        var batteryMenu = new ToolStripMenuItem("Battery & Alerts");
-        _batteryIconToggleItem = new ToolStripMenuItem("Show Battery % on tray icon", null, (_, _) =>
+        var batteryMenu = new ToolStripMenuItem("Headset Battery");
+        _batteryIconToggleItem = new ToolStripMenuItem("Show Headset % on tray icon", null, (_, _) =>
         {
             _config.ShowBatteryOnTrayIcon = !_config.ShowBatteryOnTrayIcon;
             _config.Save();
@@ -314,11 +360,33 @@ internal sealed class TrayAppContext : ApplicationContext
             _batteryIconToggleItem,
             _batteryAlertsToggleItem,
             new ToolStripSeparator(),
-            new ToolStripMenuItem("Refresh Battery Now", null, async (_, _) => await RefreshBatteryAsync(allowAlerts: true)),
+            new ToolStripMenuItem("Refresh Headset Now", null, async (_, _) => await RefreshBatteryAsync(allowAlerts: true)),
             new ToolStripMenuItem("Test Low-Battery Toast", null, (_, _) =>
                 ShowOsd("LOW BATTERY (TEST)", "Arctis Nova Pro Wireless · 13%",
                     FormatDockText(_lastBattery) is string d ? $"{d} · Swap battery soon!" : "Swap battery soon!",
                     OsdAccent.BatteryLow, durationMs: 3200, batteryBadge: 13))
+        ]);
+
+        var mouseMenu = new ToolStripMenuItem("Mouse (Viper V3 Pro)");
+        _mouseIconToggleItem = new ToolStripMenuItem("Show Mouse % tray icon", null, (_, _) =>
+        {
+            _config.ShowMouseTrayIcon = !_config.ShowMouseTrayIcon;
+            _config.Save();
+            ApplyMouseUi();
+        });
+        _mouseAlertsToggleItem = new ToolStripMenuItem("Auto low-battery alerts", null, (_, _) =>
+        {
+            _config.MouseAlertsEnabled = !_config.MouseAlertsEnabled;
+            _config.Save();
+            UpdateMenuChecks();
+        });
+        mouseMenu.DropDownItems.AddRange(
+        [
+            _mouseIconToggleItem,
+            _mouseAlertsToggleItem,
+            new ToolStripSeparator(),
+            new ToolStripMenuItem("Refresh Mouse Now", null, async (_, _) => await RefreshMouseAsync(allowAlerts: true)),
+            new ToolStripMenuItem("Show Mouse Status Toast", null, (_, _) => ShowMouseStatusOsd("VIPER V3 PRO"))
         ]);
 
         _osdToggleItem = new ToolStripMenuItem("Floating OSD on switch", null, (_, _) =>
@@ -348,6 +416,7 @@ internal sealed class TrayAppContext : ApplicationContext
         [
             _headerItem,
             _batteryItem,
+            _mouseItem,
             new ToolStripSeparator(),
             _toggleItem,
             _primaryOutItem,
@@ -356,15 +425,17 @@ internal sealed class TrayAppContext : ApplicationContext
             configOutMenu,
             micMenu,
             batteryMenu,
+            mouseMenu,
             hkMenu,
             _osdToggleItem,
-            new ToolStripMenuItem("Test Floating Notification", null, (_, _) => ShowCurrentStateOsd("STATUS CHECK")),
+            new ToolStripMenuItem("Test Floating Notification", null, (_, _) => ShowCurrentStateOsd("X1BOX STATUS")),
             _notificationsItem,
             _startupItem,
             new ToolStripSeparator(),
-            new ToolStripMenuItem("Refresh Status", null, async (_, _) =>
+            new ToolStripMenuItem("Refresh All", null, async (_, _) =>
             {
                 await RefreshBatteryAsync(allowAlerts: false);
+                await RefreshMouseAsync(allowAlerts: false);
                 await RefreshStateAsync(enforceMic: true);
             }),
             new ToolStripMenuItem("Open Config Folder", null, (_, _) => OpenConfigFolder()),
@@ -377,7 +448,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _tray = new NotifyIcon
         {
             Icon = _currentIcon,
-            Text = "SonarSwitch — Connecting...",
+            Text = "X1Box — Connecting...",
             ContextMenuStrip = menu,
             Visible = true
         };
@@ -386,6 +457,26 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             if (e.Button == MouseButtons.Left)
                 await ToggleOutputAsync();
+        };
+
+        _currentMouseIcon = IconFactory.CreateMouse(null, false);
+        _currentMouseIconKey = (null, false);
+
+        _mouseTray = new NotifyIcon
+        {
+            Icon = _currentMouseIcon,
+            Text = "X1Box · Viper V3 Pro — Reading...",
+            ContextMenuStrip = menu,
+            Visible = _config.ShowMouseTrayIcon
+        };
+
+        _mouseTray.MouseClick += async (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                await RefreshMouseAsync(allowAlerts: false);
+                ShowMouseStatusOsd("VIPER V3 PRO");
+            }
         };
 
         _hotkey.HotkeyPressed += async () => await ToggleOutputAsync();
@@ -400,7 +491,12 @@ internal sealed class TrayAppContext : ApplicationContext
         _batteryTimer.Tick += async (_, _) => await RefreshBatteryAsync(allowAlerts: true);
         _batteryTimer.Start();
 
+        _mouseTimer = new System.Windows.Forms.Timer { Interval = _config.MousePollIntervalSeconds * 1000 };
+        _mouseTimer.Tick += async (_, _) => await RefreshMouseAsync(allowAlerts: true);
+        _mouseTimer.Start();
+
         var _initBat = RefreshBatteryAsync(allowAlerts: true);
+        var _initMouse = RefreshMouseAsync(allowAlerts: true);
         var _init = RefreshStateAsync(enforceMic: true);
     }
 
@@ -517,7 +613,7 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             AppConfig.Log($"Hotkey registration failed: {err}");
             if (showToastOnFail)
-                Notify("SonarSwitch Hotkey", err ?? "Could not register hotkey.", ToolTipIcon.Warning);
+                Notify("X1Box Hotkey", err ?? "Could not register hotkey.", ToolTipIcon.Warning);
         }
         else
         {
@@ -638,6 +734,11 @@ internal sealed class TrayAppContext : ApplicationContext
         }
 
         string sub = FormatBatterySummary(_lastBattery);
+        if (_lastMouse.Available && _lastMouse.BatteryPercent.HasValue)
+        {
+            string mPart = $"Mouse {_lastMouse.BatteryPercent}%{(_lastMouse.IsCharging ? "+" : "")}";
+            sub = string.IsNullOrWhiteSpace(sub) ? mPart : $"{sub} · {mPart}";
+        }
         if (string.IsNullOrWhiteSpace(sub))
             sub = $"Hotkey: {_config.Hotkey}";
 
@@ -734,9 +835,7 @@ internal sealed class TrayAppContext : ApplicationContext
             {
                 int pct = snap.HeadsetPercent.Value;
                 if (allowAlerts && _config.BatteryAlertsEnabled)
-                {
-                    EvaluateBatteryAlerts(snap, pct);
-                }
+                    EvaluateHeadsetAlerts(snap, pct);
                 _lastSeenHeadsetPercent = pct;
             }
 
@@ -748,21 +847,60 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
-    private void EvaluateBatteryAlerts(BatterySnapshot snap, int pct)
+    private async Task RefreshMouseAsync(bool allowAlerts)
+    {
+        if (_mouseBusy) return;
+        _mouseBusy = true;
+        try
+        {
+            var snap = await RazerMouseMonitor.ReadAsync();
+
+            // Preserve last good % if mouse is temporarily asleep/idle instead of flickering to blank.
+            if (!snap.BatteryPercent.HasValue && _lastMouse.BatteryPercent.HasValue && snap.Available)
+            {
+                _lastMouse = new MouseBatterySnapshot
+                {
+                    Available = snap.Available,
+                    DeviceName = snap.DeviceName,
+                    Mode = snap.Mode,
+                    BatteryPercent = _lastMouse.BatteryPercent,
+                    RawBattery = _lastMouse.RawBattery,
+                    IsCharging = _lastMouse.IsCharging,
+                    DpiX = _lastMouse.DpiX,
+                    DpiY = _lastMouse.DpiY,
+                    PollingHz = _lastMouse.PollingHz,
+                    Error = snap.Error
+                };
+            }
+            else
+            {
+                _lastMouse = snap;
+            }
+
+            if (snap.Available && snap.BatteryPercent.HasValue && allowAlerts && _config.MouseAlertsEnabled)
+                EvaluateMouseAlerts(snap, snap.BatteryPercent.Value);
+
+            ApplyMouseUi();
+        }
+        finally
+        {
+            _mouseBusy = false;
+        }
+    }
+
+    private void EvaluateHeadsetAlerts(BatterySnapshot snap, int pct)
     {
         if (snap.IsCharging)
         {
-            // Don't nag while charging; reset alert threshold once battery climbs safely.
             if (pct > _config.LowBatteryThresholds.Max())
                 _lastAlertedThreshold = null;
             return;
         }
 
-        // Detect battery hot-swap / recharge jump
         if (_lastSeenHeadsetPercent.HasValue && _lastSeenHeadsetPercent.Value <= 25 && pct >= 63)
         {
             _lastAlertedThreshold = null;
-            AppConfig.Log($"Battery swapped/recovered: {_lastSeenHeadsetPercent}% -> {pct}%");
+            AppConfig.Log($"Headset battery swapped/recovered: {_lastSeenHeadsetPercent}% -> {pct}%");
             ShowOsd("BATTERY SWAPPED", $"Arctis Nova Pro · {pct}%",
                 FormatDockText(snap) ?? "Ready to go!", OsdAccent.BatteryGood,
                 durationMs: 2600, batteryBadge: pct, isCharging: snap.IsCharging, forceOsd: true);
@@ -785,13 +923,55 @@ internal sealed class TrayAppContext : ApplicationContext
         if (!_lastAlertedThreshold.HasValue || matched.Value < _lastAlertedThreshold.Value)
         {
             _lastAlertedThreshold = matched.Value;
-            AppConfig.Log($"Low battery alert triggered: {pct}% (threshold <= {matched.Value}%)");
-            string kicker = pct <= 13 ? "CRITICAL BATTERY" : "LOW BATTERY";
+            AppConfig.Log($"Headset low battery alert: {pct}% (<= {matched.Value}%)");
+            string kicker = pct <= 13 ? "CRITICAL HEADSET BATTERY" : "LOW HEADSET BATTERY";
             string sub = FormatDockText(snap) is string d
                 ? $"{d} · Swap battery soon!"
                 : "Swap or charge Arctis Nova Pro soon!";
             ShowOsd(kicker, $"Arctis Nova Pro · {pct}%", sub, OsdAccent.BatteryLow,
                 durationMs: 4000, batteryBadge: pct, isCharging: snap.IsCharging, forceOsd: true);
+        }
+    }
+
+    private void EvaluateMouseAlerts(MouseBatterySnapshot snap, int pct)
+    {
+        if (snap.IsCharging)
+        {
+            if (pct > _config.MouseLowBatteryThresholds.Max())
+                _lastMouseAlertedThreshold = null;
+
+            if (pct >= 100 && !_mouseFullNotified)
+            {
+                _mouseFullNotified = true;
+                AppConfig.Log("Mouse battery reached 100%.");
+                ShowOsd("MOUSE CHARGED", $"{snap.DeviceName} · 100%", "Ready to unplug", OsdAccent.BatteryGood,
+                    durationMs: 3200, batteryBadge: 100, isCharging: true, forceOsd: true);
+            }
+            return;
+        }
+
+        if (pct < 95)
+            _mouseFullNotified = false;
+
+        var sortedAsc = _config.MouseLowBatteryThresholds.OrderBy(t => t).ToList();
+        int highest = sortedAsc[^1];
+        if (pct > highest)
+        {
+            _lastMouseAlertedThreshold = null;
+            return;
+        }
+
+        int? matched = sortedAsc.Cast<int?>().FirstOrDefault(t => pct <= t!.Value);
+        if (!matched.HasValue)
+            return;
+
+        if (!_lastMouseAlertedThreshold.HasValue || matched.Value < _lastMouseAlertedThreshold.Value)
+        {
+            _lastMouseAlertedThreshold = matched.Value;
+            AppConfig.Log($"Mouse low battery alert: {pct}% (<= {matched.Value}%)");
+            string kicker = pct <= 10 ? "CRITICAL MOUSE BATTERY" : "LOW MOUSE BATTERY";
+            ShowOsd(kicker, $"{snap.DeviceName} · {pct}%", "Plug in to charge soon!", OsdAccent.BatteryLow,
+                durationMs: 4000, batteryBadge: pct, isCharging: false, forceOsd: true);
         }
     }
 
@@ -876,7 +1056,7 @@ internal sealed class TrayAppContext : ApplicationContext
 
         if (!state.Connected)
         {
-            _headerItem.Text = "Waiting for SteelSeries Sonar...";
+            _headerItem.Text = "X1Box — Waiting for SteelSeries Sonar...";
             _primaryOutItem.Checked = false;
             _secondaryOutItem.Checked = false;
             _primaryMicItem.Checked = false;
@@ -939,7 +1119,39 @@ internal sealed class TrayAppContext : ApplicationContext
         string batTag = pct.HasValue
             ? (_lastBattery.IsCharging ? $" · {pct}%+" : $" · {pct}%")
             : (_lastBattery.Available && !_lastBattery.HeadsetOnline ? " · HS Off" : "");
-        _tray.Text = TruncateTooltip($"SonarSwitch · {outputShort}{batTag} ({_config.Hotkey})");
+        _tray.Text = TruncateTooltip($"X1Box · {outputShort}{batTag} ({_config.Hotkey})");
+        UpdateMenuChecks();
+    }
+
+    private void ApplyMouseUi()
+    {
+        _mouseItem.Text = FormatMouseMenuText(_lastMouse);
+        _mouseTray.Visible = _config.ShowMouseTrayIcon;
+
+        var key = (_lastMouse.BatteryPercent, _lastMouse.IsCharging);
+        if (_currentMouseIconKey != key)
+        {
+            var nextIcon = IconFactory.CreateMouse(_lastMouse.BatteryPercent, _lastMouse.IsCharging);
+            var prev = _currentMouseIcon;
+            _currentMouseIcon = nextIcon;
+            _currentMouseIconKey = key;
+            _mouseTray.Icon = nextIcon;
+            prev?.Dispose();
+        }
+
+        if (_lastMouse.BatteryPercent.HasValue)
+        {
+            string mode = string.IsNullOrWhiteSpace(_lastMouse.Mode) ? "" : $" · {_lastMouse.Mode}";
+            string chg = _lastMouse.IsCharging ? " (chg)" : "";
+            string dpi = _lastMouse.DpiX.HasValue ? $" · {_lastMouse.DpiX} DPI" : "";
+            _mouseTray.Text = TruncateTooltip($"X1Box · Viper V3 Pro {_lastMouse.BatteryPercent}%{chg}{mode}{dpi}");
+        }
+        else
+        {
+            _mouseTray.Text = TruncateTooltip(_lastMouse.Available
+                ? "X1Box · Viper V3 Pro (asleep)"
+                : "X1Box · Viper V3 Pro not detected");
+        }
         UpdateMenuChecks();
     }
 
@@ -950,9 +1162,31 @@ internal sealed class TrayAppContext : ApplicationContext
         string title = _lastState.Connected
             ? (onPrimary ? _config.PrimaryOutput.Label : _config.SecondaryOutput.Label)
             : "Waiting for SteelSeries Sonar";
+        string sub = FormatBatterySummary(_lastBattery);
+        if (_lastMouse.BatteryPercent.HasValue)
+        {
+            string m = $"Mouse {_lastMouse.BatteryPercent}%{(_lastMouse.IsCharging ? "+" : "")}";
+            sub = string.IsNullOrWhiteSpace(sub) ? m : $"{sub} · {m}";
+        }
         var accent = !_lastState.Connected ? OsdAccent.Warning : (onPrimary ? OsdAccent.Headphones : OsdAccent.Speakers);
-        ShowOsd(kicker, title, FormatBatterySummary(_lastBattery), accent,
+        ShowOsd(kicker, title, sub, accent,
             durationMs: _config.OsdDurationMs, batteryBadge: _lastBattery.HeadsetPercent, isCharging: _lastBattery.IsCharging, forceOsd: true);
+    }
+
+    private void ShowMouseStatusOsd(string kicker)
+    {
+        if (!_lastMouse.BatteryPercent.HasValue)
+        {
+            ShowOsd(kicker, _lastMouse.DeviceName, _lastMouse.Available ? "Asleep or waking up" : "Not detected", OsdAccent.Warning, forceOsd: true);
+            return;
+        }
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(_lastMouse.Mode)) parts.Add(_lastMouse.Mode);
+        if (_lastMouse.IsCharging) parts.Add("Charging");
+        if (_lastMouse.DpiX.HasValue) parts.Add($"{_lastMouse.DpiX} DPI");
+        if (_lastMouse.PollingHz.HasValue) parts.Add($"{_lastMouse.PollingHz} Hz");
+        ShowOsd(kicker, $"{_lastMouse.DeviceName} · {_lastMouse.BatteryPercent}%", string.Join(" · ", parts),
+            OsdAccent.Mouse, durationMs: 2600, batteryBadge: _lastMouse.BatteryPercent, isCharging: _lastMouse.IsCharging, forceOsd: true);
     }
 
     private void ShowOsd(string kicker, string title, string subtitle, OsdAccent accent,
@@ -979,6 +1213,8 @@ internal sealed class TrayAppContext : ApplicationContext
         _osdToggleItem.Checked = _config.FloatingOsdEnabled;
         _batteryIconToggleItem.Checked = _config.ShowBatteryOnTrayIcon;
         _batteryAlertsToggleItem.Checked = _config.BatteryAlertsEnabled;
+        _mouseIconToggleItem.Checked = _config.ShowMouseTrayIcon;
+        _mouseAlertsToggleItem.Checked = _config.MouseAlertsEnabled;
         _notificationsItem.Checked = _config.ShowNotifications;
         _startupItem.Checked = Program.IsStartupEnabled();
         foreach (var (preset, item) in _hotkeyItems)
@@ -990,17 +1226,29 @@ internal sealed class TrayAppContext : ApplicationContext
     private static string FormatBatteryMenuText(BatterySnapshot snap)
     {
         if (!snap.Available)
-            return "Battery: Nova Pro DAC not detected";
+            return "Headset: Nova Pro DAC not detected";
         if (!snap.HeadsetOnline)
         {
             string dock = snap.DockPercent.HasValue ? $" · Dock {snap.DockPercent}%" : "";
-            return $"Battery: Headset off{dock}";
+            return $"Headset: Off{dock}";
         }
         string hs = snap.HeadsetPercent.HasValue
-            ? $"Headset {snap.HeadsetPercent}%{(snap.IsCharging ? " (charging)" : "")}"
-            : "Headset connected";
+            ? $"{snap.HeadsetPercent}%{(snap.IsCharging ? " (charging)" : "")}"
+            : "Connected";
         string dockStr = snap.DockPercent.HasValue ? $" · Dock {snap.DockPercent}%" : "";
-        return $"Battery: {hs}{dockStr}";
+        return $"Headset: {hs}{dockStr}";
+    }
+
+    private static string FormatMouseMenuText(MouseBatterySnapshot snap)
+    {
+        if (!snap.Available)
+            return "Mouse: Viper V3 Pro not detected";
+        if (!snap.BatteryPercent.HasValue)
+            return "Mouse: Viper V3 Pro (asleep)";
+        string chg = snap.IsCharging ? " (charging)" : "";
+        string mode = string.IsNullOrWhiteSpace(snap.Mode) ? "" : $" · {snap.Mode}";
+        string dpi = snap.DpiX.HasValue ? $" · {snap.DpiX} DPI" : "";
+        return $"Mouse: {snap.BatteryPercent}%{chg}{mode}{dpi}";
     }
 
     private static string FormatBatterySummary(BatterySnapshot snap)
@@ -1009,7 +1257,7 @@ internal sealed class TrayAppContext : ApplicationContext
         if (!snap.HeadsetOnline)
             return snap.DockPercent.HasValue ? $"Headset off · Dock {snap.DockPercent}%" : "Headset off";
         string hs = snap.HeadsetPercent.HasValue
-            ? $"Battery {snap.HeadsetPercent}%{(snap.IsCharging ? " (charging)" : "")}"
+            ? $"Headset {snap.HeadsetPercent}%{(snap.IsCharging ? " (charging)" : "")}"
             : "Headset online";
         string dock = snap.DockPercent.HasValue ? $" · Dock {snap.DockPercent}%" : "";
         return hs + dock;
@@ -1046,11 +1294,16 @@ internal sealed class TrayAppContext : ApplicationContext
         _pollTimer.Dispose();
         _batteryTimer.Stop();
         _batteryTimer.Dispose();
+        _mouseTimer.Stop();
+        _mouseTimer.Dispose();
         _hotkey.Dispose();
         _osd.Dispose();
         _tray.Visible = false;
         _tray.Dispose();
+        _mouseTray.Visible = false;
+        _mouseTray.Dispose();
         _currentIcon?.Dispose();
+        _currentMouseIcon?.Dispose();
         _sonar.Dispose();
         base.ExitThreadCore();
     }

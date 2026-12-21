@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
-namespace SonarSwitch;
+namespace X1Box;
 
 internal sealed class BatterySnapshot
 {

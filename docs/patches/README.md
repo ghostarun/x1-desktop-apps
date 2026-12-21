@@ -6,6 +6,7 @@ This directory indexes releases for `desktop-apps` (`ZeroFrameDesktop` and `LogP
 
 | App & Version | Date | Scope | Git Tag | Detailed Patch Log |
 | :--- | :---: | :--- | :--- | :--- |
+| **X1Box v2.0.0** | 2026-12-21 | Renamed from SonarSwitch; added zero-Synapse **Razer Viper V3 Pro** battery monitor, 2nd crisp 16×16 tray icon, low-battery/charged alerts & auto-migration | `x1box-v2.0.0` | [`X1Box/README.md`](../../X1Box/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |
 | **SonarSwitch v1.1.1** | 2026-12-21 | Razor-Sharp Native 16×16 Pixel-Grid Tray Battery % Icon with Headphone Arc / Soundbar Cue | `sonarswitch-v1.1.1` | [`SonarSwitch/README.md`](../../SonarSwitch/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |
 | **SonarSwitch v1.1.0** | 2026-12-21 | Floating OSD Toast (2nd Monitor / Topmost Primary), Direct-HID Arctis Nova Pro Battery %, Tray Icon Badge & Low-Battery Alerts | `sonarswitch-v1.1.0` | [`SonarSwitch/README.md`](../../SonarSwitch/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |
 | **SonarSwitch v1.0.0** | 2026-12-21 | SteelSeries Sonar Tray Switcher, Global Hotkey, Mic Guard, Live Device Pickers & Portable `install.ps1` | `sonarswitch-v1.0.0` | [`SonarSwitch/README.md`](../../SonarSwitch/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |

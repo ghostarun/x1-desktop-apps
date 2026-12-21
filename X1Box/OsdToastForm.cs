@@ -1,13 +1,14 @@
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 
-namespace SonarSwitch;
+namespace X1Box;
 
 internal enum OsdAccent
 {
     Headphones,
     Speakers,
     Mic,
+    Mouse,
     BatteryGood,
     BatteryLow,
     Warning
@@ -190,6 +191,7 @@ internal sealed class OsdToastForm : Form
             OsdAccent.Headphones => Color.FromArgb(34, 184, 214),
             OsdAccent.Speakers => Color.FromArgb(245, 158, 48),
             OsdAccent.Mic => Color.FromArgb(99, 179, 237),
+            OsdAccent.Mouse => Color.FromArgb(90, 240, 120),
             OsdAccent.BatteryGood => Color.FromArgb(52, 211, 153),
             OsdAccent.BatteryLow => Color.FromArgb(248, 81, 73),
             _ => Color.FromArgb(250, 204, 21)
@@ -270,6 +272,15 @@ internal sealed class OsdToastForm : Form
             g.FillPolygon(brush, cone);
             g.DrawArc(pen, cx + 0.5f, cy - 5, 6, 10, -45, 90);
             g.DrawArc(pen, cx + 2.5f, cy - 8, 8, 16, -45, 90);
+        }
+        else if (_accent == OsdAccent.Mouse)
+        {
+            // Minimalist mouse silhouette with center scroll wheel
+            var body = new RectangleF(cx - 7, cy - 10, 14, 20);
+            using var mp = BuildRoundedPath(body, 6.5f);
+            g.DrawPath(pen, mp);
+            g.DrawLine(pen, cx - 7, cy - 2, cx + 7, cy - 2);
+            g.DrawLine(pen, cx, cy - 7, cx, cy - 3);
         }
         else if (_accent is OsdAccent.BatteryLow or OsdAccent.BatteryGood)
         {
