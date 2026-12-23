@@ -10,7 +10,7 @@ internal static class Program
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "X1Box";
     private const string LegacyRunValueName = "SonarSwitch";
-    public const string AppVersion = "2.0.0";
+    public const string AppVersion = "2.1.0";
 
     [STAThread]
     private static int Main(string[] args)

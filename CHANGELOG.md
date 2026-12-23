@@ -12,6 +12,19 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [X1Box 2.1.0] — 2026-12-23
+
+**Git tag:** `x1box-v2.1.0`
+
+### Changed (Opus 5.6 High Icon Revamp)
+- **Shape-First `16×16` Tray Icons (`IconFactory.cs`):** Redesigned all three X1Box tray icons so device identity is carried by **shape** and battery urgency is carried by **color** (never ambiguous when both mouse and headset turn orange/red):
+  - **Headset:** constant **cyan** headband + bulging earcups around a dark center with razor-sharp digits (normal white, low orange, critical red, charging green + yellow bolt).
+  - **Speakers:** full-width digits standing on a constant **amber** two-driver soundbar (cut-out yellow bolt while charging).
+  - **Mouse:** solid rounded **mouse body** with scroll wheel and dark digits inside (green normal, orange low, deep red + white digits critical, yellow bolt charging, hollow slate asleep/offline).
+- **Zero-Blur Native Output:** Every pixel is fully opaque or fully transparent on a `16×16` grid (`SM_CXSMICON`), nearest-neighbor scaled at higher DPIs.
+
+---
+
 ## [X1Box 2.0.0] — 2026-12-21 *(Renamed from SonarSwitch)*
 
 **Git tag:** `x1box-v2.0.0`
