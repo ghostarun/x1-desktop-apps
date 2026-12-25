@@ -12,6 +12,16 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [X1Box 2.3.0] — 2026-12-25
+
+**Git tag:** `x1box-v2.3.0`
+
+### Fixed & Added
+- **Razor-Sharp Mouse Charging Icon (`IconFactory.cs`):** Replaced the cramped top-notch bolt that overlapped digits on 1080p with a clean **dark mouse body + bright green rim + yellow scroll wheel + bright yellow digits** — zero overlap and unmistakably charging at a glance on both `#6E6E6E` tray flyout and dark taskbar.
+- **Razer HID Race Fix (`RazerMouseMonitor.cs`):** Added cross-process mutex (`Local\X1Box_RazerHidMutex`) and strict command-echo matching (`resp[7] == cmdClass && resp[8] == cmdId`, retrying on `Busy`) so background polling and CLI `--battery`/`--status` never return stale `0%` or bogus DPI values.
+- **Mouse Charging / Unplugged & Stronger Low-Battery Alerts (`Program.cs`):** Added live **`MOUSE CHARGING`** / **`MOUSE UNPLUGGED`** floating OSD transition alerts, extended low/critical OSD duration to `5.5s` with Windows tray balloon fallback so alerts aren't missed mid-game, and added **`Test Mouse Low-Battery Toast`** under `Mouse (Viper V3 Pro)`.
+- **Arctis Nova Pro Dock Spare Battery Status (`BatteryMonitor.cs`, `Program.cs`):** Exposed `rawDockLevel`, `dockState` (`Full` / `Charging` / `Empty`), and `rawStatusHex` (bytes `0..15`) in `--battery` and `--status`, surfaced **`Dock Spare`** prominently in the tray menu & tooltip even when the headset is powered off, and added a **`DOCK BATTERY FULL`** OSD alert when the spare battery reaches `100%`.
+
 ## [X1Box 2.2.0] — 2026-12-25
 
 **Git tag:** `x1box-v2.2.0`

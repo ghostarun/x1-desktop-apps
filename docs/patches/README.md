@@ -6,6 +6,7 @@ This directory indexes releases for `desktop-apps` (`ZeroFrameDesktop` and `LogP
 
 | App & Version | Date | Scope | Git Tag | Detailed Patch Log |
 | :--- | :---: | :--- | :--- | :--- |
+| **X1Box v2.3.0** | 2026-12-25 | Clearer Mouse Charging Icon (Dark+Yellow), Razer HID Mutex/Echo Fix, Charge/Unplug & 5.5s Low-Battery Alerts, Dock Spare Battery Status | `x1box-v2.3.0` | [`X1Box/README.md`](../../X1Box/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |
 | **X1Box v2.2.0** | 2026-12-25 | Auto-Switch to Arctis Nova Pro Wireless on Hardware Power-On (3s HID Edge Detection + 2-Read Debounce + Optional Power-Off Toggle) | `x1box-v2.2.0` | [`X1Box/README.md`](../../X1Box/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |
 | **X1Box v2.1.0** | 2026-12-23 | Opus 5.6 Shape-First `16×16` Tray Icons (Cyan Earcup Headset, Amber Soundbar Speakers, Solid Mouse Body + Scroll Wheel) | `x1box-v2.1.0` | [`X1Box/README.md`](../../X1Box/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |
 | **X1Box v2.0.0** | 2026-12-21 | Renamed from SonarSwitch; added zero-Synapse **Razer Viper V3 Pro** battery monitor, 2nd crisp 16×16 tray icon, low-battery/charged alerts & auto-migration | `x1box-v2.0.0` | [`X1Box/README.md`](../../X1Box/README.md) · [`CHANGELOG.md`](../../CHANGELOG.md) |

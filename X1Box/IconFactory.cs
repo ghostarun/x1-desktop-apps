@@ -64,6 +64,26 @@ internal static class IconFactory
         "...DDDDDDDDDD...",
     ];
 
+    private static readonly string[] MouseChargingRim =
+    [
+        ".....BBBBBB.....",
+        "...BBDDDDDDBB...",
+        "..BBDDDDDDDDBB..",
+        "..BDDDDDDDDDDB..",
+        ".BDDDDDDDDDDDDB.",
+        ".BDDDDDDDDDDDDB.",
+        ".BDDDDDDDDDDDDB.",
+        ".BDDDDDDDDDDDDB.",
+        ".BDDDDDDDDDDDDB.",
+        ".BDDDDDDDDDDDDB.",
+        ".BDDDDDDDDDDDDB.",
+        ".BDDDDDDDDDDDDB.",
+        ".BDDDDDDDDDDDDB.",
+        "..BDDDDDDDDDDB..",
+        "...BBDDDDDDBB...",
+        ".....BBBBBB.....",
+    ];
+
     private static readonly string[] MouseBody =
     [
         ".....BDWWDB.....",
@@ -310,8 +330,19 @@ internal static class IconFactory
             : pct <= 20 ? LowOrange
             : MouseGreen;
 
+        if (isCharging)
+        {
+            // Zero-overlap high-contrast charging state: dark body + green rim + yellow wheel & digits.
+            Stamp(bmp, MouseChargingRim, 0, 0, MouseGreen);
+            bmp.SetPixel(7, 1, BoltYellow);
+            bmp.SetPixel(8, 1, BoltYellow);
+            bmp.SetPixel(7, 2, BoltYellow);
+            bmp.SetPixel(8, 2, BoltYellow);
+            DrawNumber(bmp, pct, 5, BoltYellow);
+            return bmp;
+        }
+
         Stamp(bmp, MouseBody, 0, 0, body);
-        if (isCharging) Stamp(bmp, Bolt, 5, 0, body);
         DrawNumber(bmp, pct, 5, critical ? White : Dark);
         return bmp;
     }

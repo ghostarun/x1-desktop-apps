@@ -10,7 +10,7 @@ internal static class Program
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "X1Box";
     private const string LegacyRunValueName = "SonarSwitch";
-    public const string AppVersion = "2.2.0";
+    public const string AppVersion = "2.3.0";
 
     [STAThread]
     private static int Main(string[] args)
@@ -72,7 +72,10 @@ internal static class Program
                     isCharging = hs.IsCharging,
                     percent = hs.HeadsetPercent,
                     dockPercent = hs.DockPercent,
+                    rawDockLevel = hs.RawDockLevel,
+                    dockState = hs.DockState,
                     statusByte = $"0x{hs.StatusByte:X2}",
+                    rawStatusHex = hs.RawStatusHex,
                     error = hs.Error
                 },
                 mouse = new
@@ -177,6 +180,8 @@ internal static class Program
                 isCharging = batStatus.IsCharging,
                 percent = batStatus.HeadsetPercent,
                 dockPercent = batStatus.DockPercent,
+                rawDockLevel = batStatus.RawDockLevel,
+                dockState = batStatus.DockState,
                 error = batStatus.Error
             },
             mouseBattery = new
@@ -284,6 +289,9 @@ internal sealed class TrayAppContext : ApplicationContext
     private int? _lastSeenHeadsetPercent;
     private int? _lastMouseAlertedThreshold;
     private bool _mouseFullNotified;
+    private bool? _lastMouseCharging;
+    private int? _lastDockPercent;
+    private bool _dockFullNotified;
     private bool? _headsetOnlineState;
     private int _consecutiveOfflineReads;
     private bool _autoSwitchOnPending;
@@ -413,7 +421,10 @@ internal sealed class TrayAppContext : ApplicationContext
             _mouseAlertsToggleItem,
             new ToolStripSeparator(),
             new ToolStripMenuItem("Refresh Mouse Now", null, async (_, _) => await RefreshMouseAsync(allowAlerts: true)),
-            new ToolStripMenuItem("Show Mouse Status Toast", null, (_, _) => ShowMouseStatusOsd("VIPER V3 PRO"))
+            new ToolStripMenuItem("Show Mouse Status Toast", null, (_, _) => ShowMouseStatusOsd("VIPER V3 PRO")),
+            new ToolStripMenuItem("Test Mouse Low-Battery Toast", null, (_, _) =>
+                ShowOsd("LOW MOUSE BATTERY (TEST)", "Razer Viper V3 Pro · 12%",
+                    "Plug in to charge soon!", OsdAccent.BatteryLow, durationMs: 5500, batteryBadge: 12, forceOsd: true))
         ]);
 
         _osdToggleItem = new ToolStripMenuItem("Floating OSD on switch", null, (_, _) =>
@@ -880,6 +891,9 @@ internal sealed class TrayAppContext : ApplicationContext
                     _lastSeenHeadsetPercent = pct;
                 }
 
+                if (allowAlerts && _config.BatteryAlertsEnabled && snap.DockPercent.HasValue)
+                    EvaluateDockAlerts(snap);
+
                 EvaluateHeadsetPowerEdge(snap);
             }
             else if (!_lastBattery.Available)
@@ -1092,12 +1106,52 @@ internal sealed class TrayAppContext : ApplicationContext
                 ? $"{d} · Swap battery soon!"
                 : "Swap or charge Arctis Nova Pro soon!";
             ShowOsd(kicker, $"Arctis Nova Pro · {pct}%", sub, OsdAccent.BatteryLow,
-                durationMs: 4000, batteryBadge: pct, isCharging: snap.IsCharging, forceOsd: true);
+                durationMs: 5500, batteryBadge: pct, isCharging: snap.IsCharging, forceOsd: true);
+            if (_config.ShowNotifications)
+                _tray.ShowBalloonTip(5500, kicker, $"Arctis Nova Pro · {pct}% — {sub}", ToolTipIcon.Warning);
         }
+    }
+
+    private void EvaluateDockAlerts(BatterySnapshot snap)
+    {
+        int dockPct = snap.DockPercent!.Value;
+        if (_lastDockPercent.HasValue && _lastDockPercent.Value < 100 && dockPct >= 100 && !_dockFullNotified)
+        {
+            _dockFullNotified = true;
+            AppConfig.Log($"Dock spare battery reached 100% (from {_lastDockPercent}%).");
+            ShowOsd("DOCK BATTERY FULL", "Arctis Spare Battery · 100%",
+                "Charged and ready to swap", OsdAccent.BatteryGood,
+                durationMs: 3600, batteryBadge: 100, isCharging: false, forceOsd: true);
+        }
+        else if (dockPct < 95)
+        {
+            _dockFullNotified = false;
+        }
+        _lastDockPercent = dockPct;
     }
 
     private void EvaluateMouseAlerts(MouseBatterySnapshot snap, int pct)
     {
+        // Detect plug-in / unplug transitions immediately
+        if (_lastMouseCharging.HasValue && _lastMouseCharging.Value != snap.IsCharging)
+        {
+            if (snap.IsCharging)
+            {
+                AppConfig.Log($"Mouse started charging at {pct}%.");
+                ShowOsd("MOUSE CHARGING", $"{snap.DeviceName} · {pct}%",
+                    $"{snap.Mode} · Charging", OsdAccent.BatteryGood,
+                    durationMs: 3500, batteryBadge: pct, isCharging: true, forceOsd: true);
+            }
+            else
+            {
+                AppConfig.Log($"Mouse unplugged at {pct}%.");
+                ShowOsd("MOUSE UNPLUGGED", $"{snap.DeviceName} · {pct}%",
+                    "Switched to wireless", OsdAccent.Mouse,
+                    durationMs: 2600, batteryBadge: pct, isCharging: false, forceOsd: true);
+            }
+        }
+        _lastMouseCharging = snap.IsCharging;
+
         if (snap.IsCharging)
         {
             if (pct > _config.MouseLowBatteryThresholds.Max())
@@ -1108,7 +1162,9 @@ internal sealed class TrayAppContext : ApplicationContext
                 _mouseFullNotified = true;
                 AppConfig.Log("Mouse battery reached 100%.");
                 ShowOsd("MOUSE CHARGED", $"{snap.DeviceName} · 100%", "Ready to unplug", OsdAccent.BatteryGood,
-                    durationMs: 3200, batteryBadge: 100, isCharging: true, forceOsd: true);
+                    durationMs: 4000, batteryBadge: 100, isCharging: true, forceOsd: true);
+                if (_config.ShowNotifications)
+                    _tray.ShowBalloonTip(4000, "Mouse Charged", $"{snap.DeviceName} reached 100%.", ToolTipIcon.Info);
             }
             return;
         }
@@ -1134,7 +1190,9 @@ internal sealed class TrayAppContext : ApplicationContext
             AppConfig.Log($"Mouse low battery alert: {pct}% (<= {matched.Value}%)");
             string kicker = pct <= 10 ? "CRITICAL MOUSE BATTERY" : "LOW MOUSE BATTERY";
             ShowOsd(kicker, $"{snap.DeviceName} · {pct}%", "Plug in to charge soon!", OsdAccent.BatteryLow,
-                durationMs: 4000, batteryBadge: pct, isCharging: false, forceOsd: true);
+                durationMs: 5500, batteryBadge: pct, isCharging: false, forceOsd: true);
+            if (_config.ShowNotifications)
+                _tray.ShowBalloonTip(5500, kicker, $"{snap.DeviceName} · {pct}% — Plug in to charge soon!", ToolTipIcon.Warning);
         }
     }
 
@@ -1281,7 +1339,9 @@ internal sealed class TrayAppContext : ApplicationContext
 
         string batTag = pct.HasValue
             ? (_lastBattery.IsCharging ? $" · {pct}%+" : $" · {pct}%")
-            : (_lastBattery.Available && !_lastBattery.HeadsetOnline ? " · HS Off" : "");
+            : (_lastBattery.Available && !_lastBattery.HeadsetOnline
+                ? (_lastBattery.DockPercent.HasValue ? $" · Off | Dock {_lastBattery.DockPercent}%" : " · HS Off")
+                : "");
         _tray.Text = TruncateTooltip($"X1Box · {outputShort}{batTag} ({_config.Hotkey})");
         UpdateMenuChecks();
     }
@@ -1392,15 +1452,14 @@ internal sealed class TrayAppContext : ApplicationContext
     {
         if (!snap.Available)
             return "Headset: Nova Pro DAC not detected";
+        string dockStr = snap.DockPercent.HasValue
+            ? $" · Dock Spare {snap.DockPercent}% ({snap.DockState})"
+            : "";
         if (!snap.HeadsetOnline)
-        {
-            string dock = snap.DockPercent.HasValue ? $" · Dock {snap.DockPercent}%" : "";
-            return $"Headset: Off{dock}";
-        }
+            return $"Headset: Off{dockStr}";
         string hs = snap.HeadsetPercent.HasValue
             ? $"{snap.HeadsetPercent}%{(snap.IsCharging ? " (charging)" : "")}"
             : "Connected";
-        string dockStr = snap.DockPercent.HasValue ? $" · Dock {snap.DockPercent}%" : "";
         return $"Headset: {hs}{dockStr}";
     }
 

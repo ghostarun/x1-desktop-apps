@@ -21,13 +21,15 @@ internal sealed class MouseBatterySnapshot
 /// <summary>
 /// Zero-Synapse, direct Win32 HID feature-report reader for Razer Viper V3 Pro
 /// (VID 0x1532, PID 0x00C0 Wired / 0x00C1 Wireless / 0x00DE SE Wired / 0x00DF SE Wireless).
-/// Uses access=0 (query-only) + FILE_SHARE_READ|WRITE so it never steals focus, hooks input,
-/// or conflicts with games or Synapse if opened manually.
+/// Uses a cross-process mutex + strict command-echo matching so background polling and CLI
+/// calls never read stale/mismatched feature-report buffers.
 /// </summary>
 internal static class RazerMouseMonitor
 {
     private const int ReportLength = 91; // 1-byte report ID + 90-byte Razer protocol packet
+    private const byte StatusBusy = 0x01;
     private const byte StatusOk = 0x02;
+    private const string HidMutexName = "Local\\X1Box_RazerHidMutex";
 
     private static readonly (string Pattern, string Name, string Mode)[] SupportedDevices =
     [
@@ -118,8 +120,22 @@ internal static class RazerMouseMonitor
         if (!Gate.Wait(0))
             return new MouseBatterySnapshot { Available = false, Error = "Mouse read already in progress." };
 
+        Mutex? ipcMutex = null;
+        bool hasMutex = false;
         try
         {
+            try
+            {
+                ipcMutex = new Mutex(false, HidMutexName);
+                hasMutex = ipcMutex.WaitOne(1500);
+            }
+            catch (AbandonedMutexException)
+            {
+                hasMutex = true;
+            }
+            if (!hasMutex)
+                return new MouseBatterySnapshot { Available = false, Error = "Mouse HID bus busy (another X1Box call)." };
+
             var found = FindMouseInterface();
             if (found == null)
                 return new MouseBatterySnapshot { Available = false, Error = "Razer Viper V3 Pro not detected." };
@@ -135,41 +151,43 @@ internal static class RazerMouseMonitor
                 return new MouseBatterySnapshot { Available = false, DeviceName = found.Value.Name, Mode = found.Value.Mode, Error = $"HID open failed (Win32 {err})." };
             }
 
-            // Battery: tx 0x1F (mouse via dongle or direct), class 0x07, cmd 0x80, size 0x02
-            byte[]? bat = Query(handle, 0x1F, 0x07, 0x80, 0x02) ?? Query(handle, 0xFF, 0x07, 0x80, 0x02);
-            if (bat == null || bat[1] != StatusOk)
+            // Battery: tx 0x1F (mouse via dongle or wired), class 0x07, cmd 0x80, size 0x02
+            byte[]? bat = QueryVerified(handle, 0x1F, 0x07, 0x80, 0x02) ?? QueryVerified(handle, 0xFF, 0x07, 0x80, 0x02);
+            if (bat == null)
             {
-                string st = bat != null ? $"0x{bat[1]:X2}" : "timeout";
                 return new MouseBatterySnapshot
                 {
                     Available = true,
                     DeviceName = found.Value.Name,
                     Mode = found.Value.Mode,
-                    Error = $"Mouse battery unavailable ({st})."
+                    Error = "Mouse battery reply timed out or mismatched."
                 };
             }
 
             int rawBat = bat[10];
             int pct = Math.Clamp((int)Math.Round(rawBat * 100.0 / 255.0), 0, 100);
 
-            byte[]? chg = Query(handle, 0x1F, 0x07, 0x84, 0x02);
-            bool charging = chg != null && chg[1] == StatusOk && chg[10] == 1;
+            byte[]? chg = QueryVerified(handle, 0x1F, 0x07, 0x84, 0x02);
+            bool charging = chg != null && chg[10] == 1;
             if (found.Value.Mode == "Wired")
                 charging = charging || pct < 100;
 
             int? dpiX = null, dpiY = null;
-            byte[]? dpi = Query(handle, 0x1F, 0x04, 0x85, 0x07);
-            if (dpi != null && dpi[1] == StatusOk)
+            byte[]? dpi = QueryVerified(handle, 0x1F, 0x04, 0x85, 0x07);
+            if (dpi != null)
             {
                 int x = (dpi[10] << 8) | dpi[11];
                 int y = (dpi[12] << 8) | dpi[13];
-                if (x >= 100 && x <= 40000) dpiX = x;
-                if (y >= 100 && y <= 40000) dpiY = y;
+                if (x >= 100 && x <= 40000 && y >= 100 && y <= 40000)
+                {
+                    dpiX = x;
+                    dpiY = y;
+                }
             }
 
             int? pollingHz = null;
-            byte[]? poll = Query(handle, 0x1F, 0x00, 0x85, 0x01);
-            if (poll != null && poll[1] == StatusOk)
+            byte[]? poll = QueryVerified(handle, 0x1F, 0x00, 0x85, 0x01);
+            if (poll != null)
             {
                 pollingHz = poll[9] switch
                 {
@@ -199,36 +217,59 @@ internal static class RazerMouseMonitor
         }
         finally
         {
+            if (hasMutex && ipcMutex != null)
+            {
+                try { ipcMutex.ReleaseMutex(); } catch { }
+            }
+            ipcMutex?.Dispose();
             Gate.Release();
         }
     }
 
-    private static byte[]? Query(SafeFileHandle handle, byte txId, byte cmdClass, byte cmdId, byte dataSize)
+    private static byte[]? QueryVerified(SafeFileHandle handle, byte txId, byte cmdClass, byte cmdId, byte dataSize)
     {
-        byte[] pkt = new byte[ReportLength];
-        pkt[0] = 0x00; // report id
-        pkt[1] = 0x00; // new command
-        pkt[2] = txId;
-        pkt[3] = 0x00;
-        pkt[4] = 0x00;
-        pkt[5] = 0x00;
-        pkt[6] = dataSize;
-        pkt[7] = cmdClass;
-        pkt[8] = cmdId;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            byte[] pkt = new byte[ReportLength];
+            pkt[0] = 0x00; // report id
+            pkt[1] = 0x00; // new command
+            pkt[2] = txId;
+            pkt[3] = 0x00;
+            pkt[4] = 0x00;
+            pkt[5] = 0x00;
+            pkt[6] = dataSize;
+            pkt[7] = cmdClass;
+            pkt[8] = cmdId;
 
-        byte crc = 0;
-        for (int i = 3; i <= 88; i++) crc ^= pkt[i];
-        pkt[89] = crc;
-        pkt[90] = 0x00;
+            byte crc = 0;
+            for (int i = 3; i <= 88; i++) crc ^= pkt[i];
+            pkt[89] = crc;
+            pkt[90] = 0x00;
 
-        if (!HidD_SetFeature(handle, pkt, pkt.Length))
-            return null;
+            if (!HidD_SetFeature(handle, pkt, pkt.Length))
+                return null;
 
-        Thread.Sleep(55);
+            for (int poll = 0; poll < 3; poll++)
+            {
+                Thread.Sleep(attempt == 0 && poll == 0 ? 60 : 40);
+                byte[] resp = new byte[ReportLength];
+                resp[0] = 0x00;
+                if (!HidD_GetFeature(handle, resp, resp.Length))
+                    break;
 
-        byte[] resp = new byte[ReportLength];
-        resp[0] = 0x00;
-        return HidD_GetFeature(handle, resp, resp.Length) ? resp : null;
+                bool echoMatches = resp[7] == cmdClass && resp[8] == cmdId;
+                if (resp[1] == StatusOk && echoMatches)
+                    return resp;
+
+                if (resp[1] == StatusBusy)
+                    continue;
+
+                // Not supported / failure on a matching echo: don't spin.
+                if (echoMatches && resp[1] is 0x03 or 0x05)
+                    return null;
+            }
+        }
+        return null;
     }
 
     private static (string Path, string Name, string Mode)? FindMouseInterface()

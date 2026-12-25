@@ -12,7 +12,9 @@ internal sealed class BatterySnapshot
     public int? RawHeadsetLevel { get; init; }
     public int? DockPercent { get; init; }
     public int? RawDockLevel { get; init; }
+    public string DockState { get; init; } = "Unknown"; // Full | Charging | Empty | Unknown
     public byte StatusByte { get; init; }
+    public string RawStatusHex { get; init; } = string.Empty;
     public string? Error { get; init; }
     public DateTime UpdatedAt { get; init; } = DateTime.Now;
 }
@@ -176,6 +178,14 @@ internal static class BatteryMonitor
 
                     int? headsetPct = online && rawHeadset <= 8 ? MapStepToPercent(rawHeadset) : null;
                     int? dockPct = rawDock <= 8 ? MapStepToPercent(rawDock) : null;
+                    string dockState = rawDock switch
+                    {
+                        8 => "Full",
+                        0 => "Empty",
+                        >= 1 and <= 7 => "Charging",
+                        _ => "Unknown"
+                    };
+                    string rawHex = string.Join(" ", resp.Take(16).Select(b => b.ToString("X2")));
 
                     return new BatterySnapshot
                     {
@@ -186,7 +196,9 @@ internal static class BatteryMonitor
                         RawHeadsetLevel = rawHeadset <= 8 ? rawHeadset : null,
                         DockPercent = dockPct,
                         RawDockLevel = rawDock <= 8 ? rawDock : null,
-                        StatusByte = status
+                        DockState = dockState,
+                        StatusByte = status,
+                        RawStatusHex = rawHex
                     };
                 }
             }
