@@ -293,8 +293,9 @@ internal static class IconFactory
         }
 
         // The frame keeps its identity colour in every state; only the digits carry urgency.
+        // Yellow digits = charging (consistent across both headset and mouse!).
         int pct = Math.Clamp(raw, 0, 100);
-        Color digits = isCharging ? ChargeGreen
+        Color digits = isCharging ? BoltYellow
             : pct <= 15 ? CriticalRed
             : pct <= 25 ? LowOrange
             : White;
@@ -308,7 +309,12 @@ internal static class IconFactory
         else
         {
             Stamp(bmp, HeadsetFrame, 0, 0, body);
-            if (isCharging) Stamp(bmp, Bolt, 5, 0, body);
+            if (isCharging)
+            {
+                // Clean yellow charging top strip (matches mouse yellow charging cue, zero digit overlap).
+                for (int x = 5; x <= 10; x++) bmp.SetPixel(x, 0, BoltYellow);
+                for (int x = 5; x <= 10; x++) bmp.SetPixel(x, 1, BoltYellow);
+            }
             DrawNumber(bmp, pct, 6, digits);
         }
         return bmp;

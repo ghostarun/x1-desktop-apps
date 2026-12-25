@@ -38,6 +38,8 @@ internal static class BatteryMonitor
         "vid_1038&pid_12e5"  // Arctis Nova Pro Wireless X Base Station
     ];
 
+    private const string HidMutexName = "Local\\X1Box_NovaHidMutex";
+
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -125,8 +127,22 @@ internal static class BatteryMonitor
             return new BatterySnapshot { Available = false, Error = "Battery read already in progress." };
         }
 
+        Mutex? ipcMutex = null;
+        bool hasMutex = false;
         try
         {
+            try
+            {
+                ipcMutex = new Mutex(false, HidMutexName);
+                hasMutex = ipcMutex.WaitOne(1500);
+            }
+            catch (AbandonedMutexException)
+            {
+                hasMutex = true;
+            }
+            if (!hasMutex)
+                return new BatterySnapshot { Available = false, Error = "Headset HID bus busy (another X1Box call)." };
+
             string? path = FindBaseStationPath(out int reportLen);
             if (string.IsNullOrEmpty(path))
             {
@@ -211,6 +227,11 @@ internal static class BatteryMonitor
         }
         finally
         {
+            if (hasMutex && ipcMutex != null)
+            {
+                try { ipcMutex.ReleaseMutex(); } catch { }
+            }
+            ipcMutex?.Dispose();
             Gate.Release();
         }
     }
@@ -257,7 +278,7 @@ internal static class BatteryMonitor
     }
 
     private static int MapStepToPercent(int step) =>
-        Math.Clamp((int)Math.Round(step * 100.0 / 8.0), 0, 100);
+        Math.Clamp((int)Math.Round(step * 100.0 / 8.0, MidpointRounding.AwayFromZero), 0, 100);
 
     private static string? FindBaseStationPath(out int reportLen)
     {

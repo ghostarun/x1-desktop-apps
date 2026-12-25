@@ -10,7 +10,7 @@ internal static class Program
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "X1Box";
     private const string LegacyRunValueName = "SonarSwitch";
-    public const string AppVersion = "2.3.0";
+    public const string AppVersion = "2.3.1";
 
     [STAThread]
     private static int Main(string[] args)
@@ -287,6 +287,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private MouseBatterySnapshot _lastMouse = new();
     private int? _lastAlertedThreshold;
     private int? _lastSeenHeadsetPercent;
+    private bool? _lastHeadsetCharging;
     private int? _lastMouseAlertedThreshold;
     private bool _mouseFullNotified;
     private bool? _lastMouseCharging;
@@ -397,9 +398,13 @@ internal sealed class TrayAppContext : ApplicationContext
             new ToolStripSeparator(),
             new ToolStripMenuItem("Refresh Headset Now", null, async (_, _) => await RefreshBatteryAsync(allowAlerts: true)),
             new ToolStripMenuItem("Test Low-Battery Toast", null, (_, _) =>
-                ShowOsd("LOW BATTERY (TEST)", "Arctis Nova Pro Wireless · 13%",
-                    FormatDockText(_lastBattery) is string d ? $"{d} · Swap battery soon!" : "Swap battery soon!",
-                    OsdAccent.BatteryLow, durationMs: 3200, batteryBadge: 13))
+            {
+                string sub = FormatDockText(_lastBattery) is string d ? $"{d} · Swap battery soon!" : "Swap battery soon!";
+                ShowOsd("LOW HEADSET BATTERY (TEST)", "Arctis Nova Pro Wireless · 13%", sub,
+                    OsdAccent.BatteryLow, durationMs: 5500, batteryBadge: 13, forceOsd: true);
+                if (_config.ShowNotifications)
+                    _tray.ShowBalloonTip(5500, "LOW HEADSET BATTERY (TEST)", $"Arctis Nova Pro Wireless · 13% — {sub}", ToolTipIcon.Warning);
+            })
         ]);
 
         var mouseMenu = new ToolStripMenuItem("Mouse (Viper V3 Pro)");
@@ -1067,6 +1072,28 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private void EvaluateHeadsetAlerts(BatterySnapshot snap, int pct)
     {
+        // Detect headset USB cable charging / unplug transitions (matching mouse parity).
+        if (_lastHeadsetCharging.HasValue && _lastHeadsetCharging.Value != snap.IsCharging)
+        {
+            if (snap.IsCharging)
+            {
+                AppConfig.Log($"Headset started charging at {pct}%.");
+                ShowOsd("HEADSET CHARGING", $"Arctis Nova Pro · {pct}%",
+                    FormatDockText(snap) ?? "Cable charging", OsdAccent.BatteryGood,
+                    durationMs: 3500, batteryBadge: pct, isCharging: true, forceOsd: true);
+                if (_config.ShowNotifications)
+                    _tray.ShowBalloonTip(3500, "Headset Charging", $"Arctis Nova Pro · {pct}% (cable charging)", ToolTipIcon.Info);
+            }
+            else
+            {
+                AppConfig.Log($"Headset unplugged at {pct}%.");
+                ShowOsd("HEADSET UNPLUGGED", $"Arctis Nova Pro · {pct}%",
+                    "Wireless mode", OsdAccent.Headphones,
+                    durationMs: 2600, batteryBadge: pct, isCharging: false, forceOsd: true);
+            }
+        }
+        _lastHeadsetCharging = snap.IsCharging;
+
         if (snap.IsCharging)
         {
             if (pct > _config.LowBatteryThresholds.Max())
@@ -1074,13 +1101,16 @@ internal sealed class TrayAppContext : ApplicationContext
             return;
         }
 
-        if (_lastSeenHeadsetPercent.HasValue && _lastSeenHeadsetPercent.Value <= 25 && pct >= 63)
+        // Catch any real hot-swap / recharge jump (e.g., 12%->100%, 25%->100%, 38%->100%, 50%->100%).
+        if (_lastSeenHeadsetPercent.HasValue && pct - _lastSeenHeadsetPercent.Value >= 35 && pct >= 75)
         {
             _lastAlertedThreshold = null;
             AppConfig.Log($"Headset battery swapped/recovered: {_lastSeenHeadsetPercent}% -> {pct}%");
             ShowOsd("BATTERY SWAPPED", $"Arctis Nova Pro · {pct}%",
                 FormatDockText(snap) ?? "Ready to go!", OsdAccent.BatteryGood,
-                durationMs: 2600, batteryBadge: pct, isCharging: snap.IsCharging, forceOsd: true);
+                durationMs: 3500, batteryBadge: pct, isCharging: snap.IsCharging, forceOsd: true);
+            if (_config.ShowNotifications)
+                _tray.ShowBalloonTip(3500, "Headset Battery Swapped", $"Arctis Nova Pro now at {pct}%.", ToolTipIcon.Info);
             return;
         }
 
@@ -1115,13 +1145,22 @@ internal sealed class TrayAppContext : ApplicationContext
     private void EvaluateDockAlerts(BatterySnapshot snap)
     {
         int dockPct = snap.DockPercent!.Value;
-        if (_lastDockPercent.HasValue && _lastDockPercent.Value < 100 && dockPct >= 100 && !_dockFullNotified)
+        if (_lastDockPercent.HasValue && _lastDockPercent.Value >= 95 && dockPct <= 75)
+        {
+            AppConfig.Log($"Dock spare battery charging started: {dockPct}% (from {_lastDockPercent}%).");
+            ShowOsd("DOCK CHARGING SPARE", $"Arctis Dock · {dockPct}%",
+                "Charging spare battery", OsdAccent.BatteryGood,
+                durationMs: 3200, batteryBadge: dockPct, isCharging: true, forceOsd: true);
+        }
+        else if (_lastDockPercent.HasValue && _lastDockPercent.Value < 100 && dockPct >= 100 && !_dockFullNotified)
         {
             _dockFullNotified = true;
             AppConfig.Log($"Dock spare battery reached 100% (from {_lastDockPercent}%).");
             ShowOsd("DOCK BATTERY FULL", "Arctis Spare Battery · 100%",
                 "Charged and ready to swap", OsdAccent.BatteryGood,
-                durationMs: 3600, batteryBadge: 100, isCharging: false, forceOsd: true);
+                durationMs: 4000, batteryBadge: 100, isCharging: false, forceOsd: true);
+            if (_config.ShowNotifications)
+                _tray.ShowBalloonTip(4000, "Dock Spare Battery Full", "Arctis spare battery reached 100% — ready to swap.", ToolTipIcon.Info);
         }
         else if (dockPct < 95)
         {

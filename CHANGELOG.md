@@ -12,6 +12,15 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [X1Box 2.3.1] — 2026-12-25
+
+**Git tag:** `x1box-v2.3.1`
+
+### Fixed & Added (Headset Alert Parity with Mouse)
+- **Headset HID Cross-Process Mutex & Consistent Rounding (`BatteryMonitor.cs`):** Added `Local\X1Box_NovaHidMutex` matching the Razer mouse fix so CLI `--battery`/`--status` never collides with the 3s background poll, and switched `MapStepToPercent` to `MidpointRounding.AwayFromZero` (`1/8` = `13%` instead of banker-rounded `12%`).
+- **Headset Charging / Unplugged / Dock / Swap Alerts (`Program.cs`):** Added **`HEADSET CHARGING`** / **`HEADSET UNPLUGGED`** OSD + tray balloon transitions, **`DOCK CHARGING SPARE`** alert when a depleted battery drops into the base station, broader hot-swap detection (`≥ 35%` jump to `≥ 75%`), and balloon fallbacks on **`BATTERY SWAPPED`**, **`DOCK BATTERY FULL`**, and **`Test Low-Battery Toast`**.
+- **Consistent Yellow Charging Cue (`IconFactory.cs`):** Headset charging now uses crisp **yellow digits + clean top yellow bar** inside the cyan earcup frame (matching the mouse yellow charging palette, zero cramped bolt overlap).
+
 ## [X1Box 2.3.0] — 2026-12-25
 
 **Git tag:** `x1box-v2.3.0`
