@@ -12,6 +12,18 @@ This repository tracks per-app SemVer tags (`zeroframe-vX.Y.Z`, `logpose-vX.Y.Z`
 
 ---
 
+## [X1Box 2.2.0] — 2026-12-25
+
+**Git tag:** `x1box-v2.2.0`
+
+### Added
+- **Auto-Switch on Arctis Nova Pro Power-On (`Program.cs`, `AppConfig.cs`):** Detects the real hardware `offline (0x01) → online (0x08/0x02)` transition directly from the base station every 3s (`HeadsetPowerPollIntervalSeconds = 3`, `HeadsetOfflineDebounceCount = 2` to ignore brief RF flickers) and automatically switches all Sonar output channels (`game`, `chat`, `media`, `aux`) to `PrimaryOutput` with a **`HEADSET CONNECTED`** floating OSD — even when Windows keeps the USB base station endpoint perpetually `active`.
+- **Manual Override Friendly & Boot-Race Safe:** Leaves output alone if you manually toggle to Speakers while the headset stays on, remembers startup state without yanking mid-session, and retries if Sonar is still coming up at boot.
+- **Tray Menu Toggles (`Headset Battery` submenu):** Added **`Auto-switch to Headset on power-on`** (ON by default) and **`Auto-switch to Speakers on power-off`** (opt-in, OFF by default).
+- **Transient HID Read Protection:** Preserves last known headset state on occasional HID timeouts instead of flickering to offline.
+
+---
+
 ## [X1Box 2.1.0] — 2026-12-23
 
 **Git tag:** `x1box-v2.1.0`

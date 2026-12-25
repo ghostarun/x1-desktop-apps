@@ -10,7 +10,7 @@ internal static class Program
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "X1Box";
     private const string LegacyRunValueName = "SonarSwitch";
-    public const string AppVersion = "2.1.0";
+    public const string AppVersion = "2.2.0";
 
     [STAThread]
     private static int Main(string[] args)
@@ -166,6 +166,10 @@ internal static class Program
             showMouseTrayIcon = config.ShowMouseTrayIcon,
             batteryAlertsEnabled = config.BatteryAlertsEnabled,
             mouseAlertsEnabled = config.MouseAlertsEnabled,
+            autoSwitchOnHeadsetPowerOn = config.AutoSwitchOnHeadsetPowerOn,
+            autoSwitchOnHeadsetPowerOff = config.AutoSwitchOnHeadsetPowerOff,
+            headsetPowerPollIntervalSeconds = config.HeadsetPowerPollIntervalSeconds,
+            headsetOfflineDebounceCount = config.HeadsetOfflineDebounceCount,
             headsetBattery = new
             {
                 available = batStatus.Available,
@@ -262,6 +266,8 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly ToolStripMenuItem _osdToggleItem;
     private readonly ToolStripMenuItem _batteryIconToggleItem;
     private readonly ToolStripMenuItem _batteryAlertsToggleItem;
+    private readonly ToolStripMenuItem _autoSwitchOnItem;
+    private readonly ToolStripMenuItem _autoSwitchOffItem;
     private readonly ToolStripMenuItem _mouseIconToggleItem;
     private readonly ToolStripMenuItem _mouseAlertsToggleItem;
     private readonly ToolStripMenuItem _notificationsItem;
@@ -278,6 +284,10 @@ internal sealed class TrayAppContext : ApplicationContext
     private int? _lastSeenHeadsetPercent;
     private int? _lastMouseAlertedThreshold;
     private bool _mouseFullNotified;
+    private bool? _headsetOnlineState;
+    private int _consecutiveOfflineReads;
+    private bool _autoSwitchOnPending;
+    private bool _autoSwitchOffPending;
 
     private Icon? _currentIcon;
     private (TrayIconKind Kind, int? Pct, bool Charging, bool ShowNum)? _currentIconKey;
@@ -355,10 +365,27 @@ internal sealed class TrayAppContext : ApplicationContext
             _config.Save();
             UpdateMenuChecks();
         });
+        _autoSwitchOnItem = new ToolStripMenuItem("Auto-switch to Headset on power-on", null, (_, _) =>
+        {
+            _config.AutoSwitchOnHeadsetPowerOn = !_config.AutoSwitchOnHeadsetPowerOn;
+            if (!_config.AutoSwitchOnHeadsetPowerOn) _autoSwitchOnPending = false;
+            _config.Save();
+            UpdateMenuChecks();
+        });
+        _autoSwitchOffItem = new ToolStripMenuItem("Auto-switch to Speakers on power-off", null, (_, _) =>
+        {
+            _config.AutoSwitchOnHeadsetPowerOff = !_config.AutoSwitchOnHeadsetPowerOff;
+            if (!_config.AutoSwitchOnHeadsetPowerOff) _autoSwitchOffPending = false;
+            _config.Save();
+            UpdateMenuChecks();
+        });
         batteryMenu.DropDownItems.AddRange(
         [
             _batteryIconToggleItem,
             _batteryAlertsToggleItem,
+            new ToolStripSeparator(),
+            _autoSwitchOnItem,
+            _autoSwitchOffItem,
             new ToolStripSeparator(),
             new ToolStripMenuItem("Refresh Headset Now", null, async (_, _) => await RefreshBatteryAsync(allowAlerts: true)),
             new ToolStripMenuItem("Test Low-Battery Toast", null, (_, _) =>
@@ -487,7 +514,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _pollTimer.Tick += async (_, _) => await RefreshStateAsync(enforceMic: true);
         _pollTimer.Start();
 
-        _batteryTimer = new System.Windows.Forms.Timer { Interval = _config.BatteryPollIntervalSeconds * 1000 };
+        _batteryTimer = new System.Windows.Forms.Timer { Interval = _config.HeadsetPowerPollIntervalSeconds * 1000 };
         _batteryTimer.Tick += async (_, _) => await RefreshBatteryAsync(allowAlerts: true);
         _batteryTimer.Start();
 
@@ -644,6 +671,8 @@ internal sealed class TrayAppContext : ApplicationContext
     private async Task ToggleOutputAsync()
     {
         if (_busy) return;
+        _autoSwitchOnPending = false;
+        _autoSwitchOffPending = false;
         _busy = true;
         try
         {
@@ -682,6 +711,8 @@ internal sealed class TrayAppContext : ApplicationContext
     private async Task SwitchOutputAsync(OutputTarget target)
     {
         if (_busy) return;
+        _autoSwitchOnPending = false;
+        _autoSwitchOffPending = false;
         _busy = true;
         try
         {
@@ -829,21 +860,153 @@ internal sealed class TrayAppContext : ApplicationContext
         try
         {
             var snap = await BatteryMonitor.ReadAsync();
-            _lastBattery = snap;
 
-            if (snap.Available && snap.HeadsetOnline && snap.HeadsetPercent.HasValue)
+            bool changed = snap.Available != _lastBattery.Available
+                           || snap.HeadsetOnline != _lastBattery.HeadsetOnline
+                           || snap.IsCharging != _lastBattery.IsCharging
+                           || snap.HeadsetPercent != _lastBattery.HeadsetPercent
+                           || snap.DockPercent != _lastBattery.DockPercent;
+
+            // Preserve last good state on transient HID read timeouts instead of flickering.
+            if (snap.Available && snap.Error == null)
             {
-                int pct = snap.HeadsetPercent.Value;
-                if (allowAlerts && _config.BatteryAlertsEnabled)
-                    EvaluateHeadsetAlerts(snap, pct);
-                _lastSeenHeadsetPercent = pct;
+                _lastBattery = snap;
+
+                if (snap.HeadsetOnline && snap.HeadsetPercent.HasValue)
+                {
+                    int pct = snap.HeadsetPercent.Value;
+                    if (allowAlerts && _config.BatteryAlertsEnabled)
+                        EvaluateHeadsetAlerts(snap, pct);
+                    _lastSeenHeadsetPercent = pct;
+                }
+
+                EvaluateHeadsetPowerEdge(snap);
+            }
+            else if (!_lastBattery.Available)
+            {
+                _lastBattery = snap;
             }
 
-            ApplyUiState(_lastState);
+            if (changed || _autoSwitchOnPending || _autoSwitchOffPending)
+                ApplyUiState(_lastState);
+
+            if (_autoSwitchOnPending)
+            {
+                bool handled = await TryAutoSwitchOutputAsync(_config.PrimaryOutput, "HEADSET CONNECTED", isPrimaryTarget: true);
+                if (handled) _autoSwitchOnPending = false;
+            }
+            else if (_autoSwitchOffPending)
+            {
+                bool handled = await TryAutoSwitchOutputAsync(_config.SecondaryOutput, "HEADSET OFF", isPrimaryTarget: false);
+                if (handled) _autoSwitchOffPending = false;
+            }
         }
         finally
         {
             _batteryBusy = false;
+        }
+    }
+
+    private void EvaluateHeadsetPowerEdge(BatterySnapshot snap)
+    {
+        if (!snap.HeadsetOnline)
+        {
+            _consecutiveOfflineReads++;
+
+            if (_headsetOnlineState == null && _consecutiveOfflineReads >= _config.HeadsetOfflineDebounceCount)
+            {
+                _headsetOnlineState = false;
+                return;
+            }
+
+            if (_headsetOnlineState == true && _consecutiveOfflineReads >= _config.HeadsetOfflineDebounceCount)
+            {
+                _headsetOnlineState = false;
+                _autoSwitchOnPending = false;
+                AppConfig.Log($"Headset powered off / disconnected (autoSwitchOff={_config.AutoSwitchOnHeadsetPowerOff}).");
+                if (_config.AutoSwitchOnHeadsetPowerOff)
+                    _autoSwitchOffPending = true;
+            }
+            return;
+        }
+
+        // Headset reports online (0x08 wireless or 0x02 cable charging).
+        _consecutiveOfflineReads = 0;
+
+        if (_headsetOnlineState == null)
+        {
+            // Startup baseline: remember current state without unexpectedly overriding output.
+            _headsetOnlineState = true;
+            return;
+        }
+
+        if (_headsetOnlineState == false)
+        {
+            _headsetOnlineState = true;
+            _autoSwitchOffPending = false;
+            AppConfig.Log($"Headset powered on / connected (autoSwitchOn={_config.AutoSwitchOnHeadsetPowerOn}).");
+            if (_config.AutoSwitchOnHeadsetPowerOn)
+                _autoSwitchOnPending = true;
+        }
+    }
+
+    private async Task<bool> TryAutoSwitchOutputAsync(OutputTarget target, string kicker, bool isPrimaryTarget)
+    {
+        if (_busy) return false;
+        _busy = true;
+        try
+        {
+            var state = await _sonar.GetStateAsync();
+            if (!state.Connected)
+                return false; // Retry on next tick (e.g. Windows boot race).
+
+            _config.AutoSeedIfNeeded(state);
+            string targetId = _config.ResolveDeviceId(target, state, "render");
+            if (string.IsNullOrWhiteSpace(targetId) || !state.IsDeviceActive(targetId))
+                return true; // Nothing valid to switch to; don't spin forever.
+
+            string currentGame = state.GetChannelDevice("game");
+            if (string.Equals(currentGame, targetId, StringComparison.OrdinalIgnoreCase))
+                return true; // Already routed to target.
+
+            var (ok, err) = await _sonar.SetOutputDevicesAsync(_config.OutputChannels, targetId);
+            if (!ok)
+            {
+                AppConfig.Log($"Auto-switch failed -> {target.Label}: {err}");
+                return false;
+            }
+
+            AppConfig.Log($"Auto-switched output -> {target.Label} ({kicker})");
+            var after = await _sonar.GetStateAsync();
+            if (after.Connected)
+            {
+                await EnforceMicGuardIfNeededAsync(after);
+                after = await _sonar.GetStateAsync();
+                _lastState = after;
+                ApplyUiState(after);
+            }
+
+            string sub = FormatBatterySummary(_lastBattery);
+            if (_lastMouse.Available && _lastMouse.BatteryPercent.HasValue)
+            {
+                string mPart = $"Mouse {_lastMouse.BatteryPercent}%{(_lastMouse.IsCharging ? "+" : "")}";
+                sub = string.IsNullOrWhiteSpace(sub) ? mPart : $"{sub} · {mPart}";
+            }
+
+            ShowOsd(
+                kicker: kicker,
+                title: target.Label,
+                subtitle: sub,
+                accent: isPrimaryTarget ? OsdAccent.Headphones : OsdAccent.Speakers,
+                durationMs: _config.OsdDurationMs,
+                batteryBadge: _lastBattery.HeadsetPercent,
+                isCharging: _lastBattery.IsCharging
+            );
+            return true;
+        }
+        finally
+        {
+            _busy = false;
         }
     }
 
@@ -1213,6 +1376,8 @@ internal sealed class TrayAppContext : ApplicationContext
         _osdToggleItem.Checked = _config.FloatingOsdEnabled;
         _batteryIconToggleItem.Checked = _config.ShowBatteryOnTrayIcon;
         _batteryAlertsToggleItem.Checked = _config.BatteryAlertsEnabled;
+        _autoSwitchOnItem.Checked = _config.AutoSwitchOnHeadsetPowerOn;
+        _autoSwitchOffItem.Checked = _config.AutoSwitchOnHeadsetPowerOff;
         _mouseIconToggleItem.Checked = _config.ShowMouseTrayIcon;
         _mouseAlertsToggleItem.Checked = _config.MouseAlertsEnabled;
         _notificationsItem.Checked = _config.ShowNotifications;

@@ -31,6 +31,10 @@ internal sealed class AppConfig
     public bool ShowBatteryOnTrayIcon { get; set; } = true;
     public bool BatteryAlertsEnabled { get; set; } = true;
     public int BatteryPollIntervalSeconds { get; set; } = 30;
+    public bool AutoSwitchOnHeadsetPowerOn { get; set; } = true;
+    public bool AutoSwitchOnHeadsetPowerOff { get; set; } = false;
+    public int HeadsetPowerPollIntervalSeconds { get; set; } = 3;
+    public int HeadsetOfflineDebounceCount { get; set; } = 2;
     public List<int> LowBatteryThresholds { get; set; } = [25, 13, 0];
 
     // Razer Viper V3 Pro mouse monitoring
@@ -221,6 +225,10 @@ internal sealed class AppConfig
         if (PollIntervalSeconds > 60) PollIntervalSeconds = 60;
         if (BatteryPollIntervalSeconds < 10) BatteryPollIntervalSeconds = 10;
         if (BatteryPollIntervalSeconds > 300) BatteryPollIntervalSeconds = 300;
+        if (HeadsetPowerPollIntervalSeconds < 2) HeadsetPowerPollIntervalSeconds = 2;
+        if (HeadsetPowerPollIntervalSeconds > 30) HeadsetPowerPollIntervalSeconds = 30;
+        if (HeadsetOfflineDebounceCount < 1) HeadsetOfflineDebounceCount = 1;
+        if (HeadsetOfflineDebounceCount > 10) HeadsetOfflineDebounceCount = 10;
         if (MousePollIntervalSeconds < 15) MousePollIntervalSeconds = 15;
         if (MousePollIntervalSeconds > 300) MousePollIntervalSeconds = 300;
         if (OsdDurationMs < 800) OsdDurationMs = 800;
